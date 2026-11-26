@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,12 @@ const (
 	maxSavedProfiles = 20
 	// Fail open if the latest sampled usage is too old.
 	snapshotExpireInterval = 3 * refreshInterval
+	// Fraction of the cgroup limit passed to debug.SetMemoryLimit.
+	// GOGC=100 waits until the live heap doubles, so the next GC goal can sit
+	// above the cgroup limit and garbage from existing connections is not
+	// collected before OOM. 80% makes the runtime collect earlier and still
+	// leaves room for stacks and RSS that Go does not count.
+	goMemoryLimitPercent = 80
 )
 
 type UsageSnapshot struct {
@@ -55,6 +62,7 @@ type MemManager struct {
 	maxSavedProfiles  int           // used for test
 	snapshotExpire    time.Duration // used for test
 	memoryLimit       uint64
+	goMemoryLimitSet  bool
 	latestUsage       atomic.Value
 	// connBufferMemDelta tracks the estimated buffer memory change since the latest refreshUsage.
 	connBufferMemDelta atomic.Int64
@@ -82,6 +90,7 @@ func (m *MemManager) Start(ctx context.Context) {
 	}
 	m.memoryLimit = limit
 	metrics.MemoryQuotaGauge.Set(float64(limit))
+	m.setGoMemoryLimit()
 	if _, err = m.refreshUsage(); err != nil {
 		return
 	}
@@ -90,6 +99,19 @@ func (m *MemManager) Start(ctx context.Context) {
 	m.wg.RunWithRecover(func() {
 		m.refreshLoop(childCtx)
 	}, nil, m.lg)
+}
+
+func (m *MemManager) setGoMemoryLimit() {
+	if m.goMemoryLimitSet {
+		return
+	}
+	goLimit := int64(m.memoryLimit) * goMemoryLimitPercent / 100
+	if goLimit <= 0 {
+		return
+	}
+	debug.SetMemoryLimit(goLimit)
+	m.goMemoryLimitSet = true
+	m.lg.Info("set go memory limit", zap.Uint64("cgroup_limit", m.memoryLimit), zap.Int64("go_memory_limit", goLimit))
 }
 
 func (m *MemManager) refreshLoop(ctx context.Context) {
