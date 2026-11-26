@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path"
+	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -141,6 +142,8 @@ func TestShouldRejectNewConnTracksConnBufferMemory(t *testing.T) {
 	cfgGetter := mockCfgGetter{cfg: cfg}
 	var used atomic.Uint64
 	used.Store(890)
+	beforeGoLimit := debug.SetMemoryLimit(-1)
+	defer debug.SetMemoryLimit(beforeGoLimit)
 	memory.MemUsed = func() (uint64, error) {
 		return used.Load(), nil
 	}
@@ -182,4 +185,27 @@ func TestShouldRejectNewConnTracksConnBufferMemory(t *testing.T) {
 	require.Equal(t, 0.9, threshold)
 	require.Equal(t, uint64(890), snapshot.Used)
 	require.InDelta(t, 0.89, snapshot.Usage, 0.0001)
+}
+
+func TestSetGoMemoryLimit(t *testing.T) {
+	oldMemUsed, oldMemTotal := memory.MemUsed, memory.MemTotal
+	defer func() {
+		memory.MemUsed = oldMemUsed
+		memory.MemTotal = oldMemTotal
+	}()
+
+	const total = uint64(10 << 30)
+	memory.MemUsed = func() (uint64, error) {
+		return total / 2, nil
+	}
+	memory.MemTotal = func() (uint64, error) {
+		return total, nil
+	}
+	before := debug.SetMemoryLimit(-1)
+	defer debug.SetMemoryLimit(before)
+	m := NewMemManager(zap.NewNop(), &mockCfgGetter{cfg: config.NewConfig()})
+	m.Start(context.Background())
+	require.Equal(t, int64(total)*goMemoryLimitPercent/100, debug.SetMemoryLimit(-1))
+	m.Close()
+	require.Equal(t, int64(total)*goMemoryLimitPercent/100, debug.SetMemoryLimit(-1))
 }
