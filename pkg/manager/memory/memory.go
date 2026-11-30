@@ -10,9 +10,11 @@ import (
 	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/util/cgroup"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/pkg/metrics"
@@ -35,9 +37,18 @@ const (
 	// GOGC=100 waits until the live heap doubles, so the next GC goal can sit
 	// above the cgroup limit and garbage from existing connections is not
 	// collected before OOM. 80% makes the runtime collect earlier and still
-	// leaves room for stacks and RSS that Go does not count.
+	// leaves room for memory that Go does not count.
 	goMemoryLimitPercent = 80
 )
+
+// The TiDB hook also detects limits on non-containerized systemd services.
+// It changes process-wide memory readers, so initialize it only once at startup.
+var initMemoryHook = sync.OnceValues(func() (uint64, error) {
+	if err := memory.InitMemoryHook(); err != nil {
+		return 0, err
+	}
+	return cgroup.GetMemoryLimit()
+})
 
 type UsageSnapshot struct {
 	Used       uint64
@@ -62,7 +73,6 @@ type MemManager struct {
 	maxSavedProfiles  int           // used for test
 	snapshotExpire    time.Duration // used for test
 	memoryLimit       uint64
-	goMemoryLimitSet  bool
 	latestUsage       atomic.Value
 	// connBufferMemDelta tracks the estimated buffer memory change since the latest refreshUsage.
 	connBufferMemDelta atomic.Int64
@@ -82,11 +92,20 @@ func NewMemManager(lg *zap.Logger, cfgGetter config.ConfigGetter) *MemManager {
 }
 
 func (m *MemManager) Start(ctx context.Context) {
+	cgroupLimit, err := initMemoryHook()
+	if err != nil {
+		m.lg.Warn("initialize cgroup memory detection failed", zap.Error(err))
+	}
 	// Call the memory.MemTotal and memory.MemUsed in TiDB repo because they have considered cgroup.
 	limit, err := memory.MemTotal()
 	if err != nil || limit == 0 {
 		m.lg.Warn("get memory limit failed", zap.Uint64("limit", limit), zap.Error(err))
 		return
+	}
+	// InitMemoryHook switches readers, but MemTotal may still cache the host
+	// capacity for a minute. Apply the cgroup limit directly on the first sample.
+	if cgroupLimit > 0 {
+		limit = min(limit, cgroupLimit)
 	}
 	m.memoryLimit = limit
 	metrics.MemoryQuotaGauge.Set(float64(limit))
@@ -102,15 +121,11 @@ func (m *MemManager) Start(ctx context.Context) {
 }
 
 func (m *MemManager) setGoMemoryLimit() {
-	if m.goMemoryLimitSet {
-		return
-	}
 	goLimit := int64(m.memoryLimit) * goMemoryLimitPercent / 100
-	if goLimit <= 0 {
+	if goLimit <= 0 || goLimit >= debug.SetMemoryLimit(-1) {
 		return
 	}
 	debug.SetMemoryLimit(goLimit)
-	m.goMemoryLimitSet = true
 	m.lg.Info("set go memory limit", zap.Uint64("cgroup_limit", m.memoryLimit), zap.Int64("go_memory_limit", goLimit))
 }
 

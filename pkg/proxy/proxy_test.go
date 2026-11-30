@@ -128,7 +128,15 @@ func TestTrackConnBufferMemDelta(t *testing.T) {
 	}
 	require.NoError(t, certManager.Init(cfg, lg, nil))
 	memUsage := &mockMemUsageProvider{}
-	server, err := NewSQLServer(lg, cfg, certManager, id.NewIDManager(), nil, nil, &mockHsHandler{}, memUsage, memUsage)
+	closeStarted, finishClose := make(chan struct{}), make(chan struct{})
+	var finishOnce sync.Once
+	finish := func() { finishOnce.Do(func() { close(finishClose) }) }
+	handler := &mockHsHandler{onConnClose: func(backend.ConnContext, backend.ErrorSource) error {
+		close(closeStarted)
+		<-finishClose
+		return nil
+	}}
+	server, err := NewSQLServer(lg, cfg, certManager, id.NewIDManager(), nil, nil, handler, memUsage, memUsage)
 	require.NoError(t, err)
 	server.Run(context.Background(), nil)
 	defer func() {
@@ -136,6 +144,7 @@ func TestTrackConnBufferMemDelta(t *testing.T) {
 		require.NoError(t, server.Close())
 		certManager.Close()
 	}()
+	defer finish()
 
 	conn, err := net.Dial("tcp", server.listeners[0].Addr().String())
 	require.NoError(t, err)
@@ -144,6 +153,30 @@ func TestTrackConnBufferMemDelta(t *testing.T) {
 		return memUsage.connBufferMemDelta.Load() == int64(cfg.Proxy.ConnBufferSize*2)
 	}, time.Second, 10*time.Millisecond)
 
+	// Even a client stuck in the handshake must be interrupted by memory shedding.
+	memUsage.toRelease.Store(1)
+	server.mu.RLock()
+	clients := make([]memoryConn, 0, len(server.mu.clients))
+	for _, cc := range server.mu.clients {
+		clients = append(clients, cc)
+	}
+	server.mu.RUnlock()
+	server.shedConnections(clients)
+	select {
+	case <-closeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("handshake was not interrupted")
+	}
+	require.False(t, clients[0].ForceClose())
+	// Teardown is still running: no buffer charge has been returned yet.
+	require.Equal(t, int64(8192), memUsage.connBufferMemDelta.Load())
+	server.shedConnections(clients)
+	require.Equal(t, int64(8192), memUsage.connBufferMemDelta.Load())
+	// A config reload must not change the charge returned for this connection.
+	cfg.Proxy.ConnBufferSize *= 2
+	server.reset(cfg)
+
+	finish()
 	require.NoError(t, conn.Close())
 	require.Eventually(t, func() bool {
 		return memUsage.connBufferMemDelta.Load() == 0
@@ -541,10 +574,12 @@ type mockHsHandler struct {
 	backend.DefaultHandshakeHandler
 	handshakeResp func(ctx backend.ConnContext, _ *pnet.HandshakeResp) error
 	getRouter     func(ctx backend.ConnContext, _ *pnet.HandshakeResp) (router.Router, error)
+	onConnClose   func(backend.ConnContext, backend.ErrorSource) error
 }
 
 type mockMemUsageProvider struct {
 	reject             bool
+	toRelease          atomic.Int64
 	connBufferMemDelta atomic.Int64
 }
 
@@ -560,7 +595,74 @@ func (m *mockMemUsageProvider) UpdateConnBufferMemory(delta int64) {
 }
 
 func (m *mockMemUsageProvider) MemoryToRelease() int64 {
-	return 0
+	return m.toRelease.Load()
+}
+
+type mockMemoryConn struct {
+	mem      int64
+	inTxn    bool
+	graceful bool
+	closing  bool
+}
+
+func (c *mockMemoryConn) CheckBackend()       {}
+func (c *mockMemoryConn) EstimatedMem() int64 { return c.mem }
+func (c *mockMemoryConn) InTxn() bool         { return c.inTxn || c.graceful }
+func (c *mockMemoryConn) ForceClose() bool {
+	if c.closing {
+		return false
+	}
+	c.closing = true
+	c.graceful = false
+	return true
+}
+
+func TestShedConnections(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		need            int64
+		want            []bool
+		wantNext        []bool
+		pendingGraceful bool
+		alreadyClosing  bool
+		allInTxn        bool
+	}{
+		{name: "disabled", need: 0, want: []bool{false, false, false}, wantNext: []bool{false, false, false}},
+		{name: "prefer idle", need: 50, want: []bool{false, true, false}, wantNext: []bool{true, true, false}},
+		{name: "select both passes", need: 150, want: []bool{true, true, false}, wantNext: []bool{true, true, true}},
+		{name: "not enough connections", need: 400, want: []bool{true, true, true}, wantNext: []bool{true, true, true}},
+		{name: "force pending transaction", need: 50, pendingGraceful: true, allInTxn: true, want: []bool{true, false, false}, wantNext: []bool{true, true, false}},
+		{name: "skip forced close", need: 150, alreadyClosing: true, want: []bool{true, true, true}, wantNext: []bool{true, true, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := &mockMemUsageProvider{}
+			mem.toRelease.Store(tc.need)
+			s := &SQLServer{logger: zap.NewNop(), connMemory: mem}
+			clients := []*mockMemoryConn{
+				{mem: 100, inTxn: true, graceful: tc.pendingGraceful, closing: tc.alreadyClosing},
+				{mem: 100, inTxn: tc.allInTxn},
+				{mem: 100, inTxn: true},
+			}
+			conns := []memoryConn{clients[0], clients[1], clients[2]}
+			s.shedConnections(conns)
+			for i, cc := range clients {
+				require.Equal(t, tc.want[i], cc.closing)
+			}
+			require.Zero(t, mem.connBufferMemDelta.Load())
+			// If memory is still high next tick, continue closing other connections.
+			s.shedConnections(conns)
+			for i, cc := range clients {
+				require.Equal(t, tc.wantNext[i], cc.closing)
+			}
+		})
+	}
+}
+
+func (handler *mockHsHandler) OnConnClose(ctx backend.ConnContext, src backend.ErrorSource) error {
+	if handler.onConnClose != nil {
+		return handler.onConnClose(ctx, src)
+	}
+	return handler.DefaultHandshakeHandler.OnConnClose(ctx, src)
 }
 
 // HandleHandshakeResp only panics for the first connections.
