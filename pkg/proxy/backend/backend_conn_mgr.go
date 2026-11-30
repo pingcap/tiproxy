@@ -159,6 +159,10 @@ type BackendConnManager struct {
 	redirectResCh chan *redirectResult
 	// GracefulClose() sets it without lock.
 	closeStatus atomic.Int32
+	// readingCmd is set after a client packet is seen and before processLock is held
+	// for that command. The packet read happens outside the lock, so without this flag
+	// an idle close can drop a command that has already arrived.
+	readingCmd atomic.Bool
 	// The time when the connection was created.
 	createTime time.Time
 	// The last time when the backend is active.
@@ -397,6 +401,10 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 		mgr.SetQuitSourceByErr(err)
 		return
 	}
+	// Peek returning means a command has arrived. Mark it before reading the rest of
+	// the packet so the memory shedder does not treat this session as idle.
+	mgr.readingCmd.Store(true)
+	defer mgr.readingCmd.Store(false)
 	cmd = pnet.Command(firstByte)
 	var request []byte
 	// If the packet is too large, forward it in the streaming mode to avoid OOM.
@@ -424,6 +432,9 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 
 	var stmtID uint32
 	mgr.processLock.Lock()
+	// The command is now covered by processLock. Clear the flag so a graceful close
+	// requested while the packet was being read can run after this command finishes.
+	mgr.readingCmd.Store(false)
 	defer func() {
 		if err != nil && !pnet.IsMySQLError(err) {
 			mgr.SetQuitSourceByErr(err)
@@ -825,8 +836,37 @@ func (mgr *BackendConnManager) GracefulClose() {
 	}
 }
 
+// TryGracefulClose requests a graceful close without blocking the caller.
+// It returns false when the connection is already closing or the signal buffer is full.
+func (mgr *BackendConnManager) TryGracefulClose() bool {
+	if mgr == nil || mgr.readingCmd.Load() || !mgr.closeStatus.CompareAndSwap(statusActive, statusNotifyClose) {
+		return false
+	}
+	select {
+	case mgr.signalReceived <- signalTypeGracefulClose:
+		return true
+	default:
+		mgr.closeStatus.CompareAndSwap(statusNotifyClose, statusActive)
+		return false
+	}
+}
+
+// InTxn reports whether the session is in a transaction.
+// A connection whose state cannot be observed is reported as in a transaction,
+// so memory shedding closes confirmed non-transaction sessions first.
+func (mgr *BackendConnManager) InTxn() bool {
+	if mgr == nil || mgr.readingCmd.Load() || !mgr.processLock.TryLock() {
+		return true
+	}
+	defer mgr.processLock.Unlock()
+	if mgr.closeStatus.Load() != statusActive || mgr.cmdProcessor == nil {
+		return true
+	}
+	return mgr.cmdProcessor.serverStatus&StatusInTrans > 0
+}
+
 func (mgr *BackendConnManager) tryGracefulClose(ctx context.Context) {
-	if mgr.closeStatus.Load() != statusNotifyClose || ctx.Err() != nil {
+	if mgr.closeStatus.Load() != statusNotifyClose || ctx.Err() != nil || mgr.readingCmd.Load() {
 		return
 	}
 	if !mgr.cmdProcessor.finishedTxn() {

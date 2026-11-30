@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"sync/atomic"
 
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/pkg/metrics"
@@ -22,6 +23,10 @@ type ClientConnection struct {
 	backendTLSConfig  *tls.Config   // the TLS config to connect to TiDB server.
 	pkt               pnet.PacketIO // a helper to read and write data in packet format.
 	connMgr           *backend.BackendConnManager
+	// estimatedMem is the buffer memory charged when the connection was accepted.
+	estimatedMem int64
+	// memCharged is cleared when that charge is returned to connMemory.
+	memCharged atomic.Bool
 }
 
 func NewClientConnection(logger *zap.Logger, conn net.Conn, frontendTLSConfig *tls.Config, backendTLSConfig *tls.Config,
@@ -34,13 +39,41 @@ func NewClientConnection(logger *zap.Logger, conn net.Conn, frontendTLSConfig *t
 		opts = append(opts, pnet.WithProxy)
 	}
 	pkt := pnet.NewPacketIO(conn, logger, bcConfig.ConnBufferSize, opts...)
-	return &ClientConnection{
+	cc := &ClientConnection{
 		logger:            logger,
 		frontendTLSConfig: frontendTLSConfig,
 		backendTLSConfig:  backendTLSConfig,
 		pkt:               pkt,
 		connMgr:           bemgr,
+		estimatedMem:      estimatedConnMem(bcConfig.ConnBufferSize),
 	}
+	cc.memCharged.Store(true)
+	return cc
+}
+
+// EstimatedMem returns the buffer memory recorded for this connection at accept time.
+func (cc *ClientConnection) EstimatedMem() int64 {
+	if cc == nil {
+		return 0
+	}
+	return cc.estimatedMem
+}
+
+// ReleaseEstimatedMem returns the accept-time charge once.
+// Idle shedding and connection teardown both return it, and only the first call does.
+func (cc *ClientConnection) ReleaseEstimatedMem() int64 {
+	if cc == nil || !cc.memCharged.CompareAndSwap(true, false) {
+		return 0
+	}
+	return cc.estimatedMem
+}
+
+func estimatedConnMem(bufferSize int) int64 {
+	if bufferSize == 0 {
+		bufferSize = pnet.DefaultConnBufferSize
+	}
+	// Read buffer + write buffer. This is the same charge applied to MemManager.
+	return int64(bufferSize) * 2
 }
 
 func (cc *ClientConnection) Run(ctx context.Context) {
@@ -82,6 +115,22 @@ func (cc *ClientConnection) processMsg(ctx context.Context) error {
 
 func (cc *ClientConnection) GracefulClose() {
 	cc.connMgr.GracefulClose()
+}
+
+// TryGracefulClose requests a graceful close without blocking.
+func (cc *ClientConnection) TryGracefulClose() bool {
+	if cc == nil || cc.connMgr == nil {
+		return false
+	}
+	return cc.connMgr.TryGracefulClose()
+}
+
+// InTxn reports whether the session is in a transaction.
+func (cc *ClientConnection) InTxn() bool {
+	if cc == nil || cc.connMgr == nil {
+		return true
+	}
+	return cc.connMgr.InTxn()
 }
 
 // CheckBackend applies backend health policy and probes an idle backend connection when due.

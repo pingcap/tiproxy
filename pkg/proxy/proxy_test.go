@@ -559,6 +559,10 @@ func (m *mockMemUsageProvider) UpdateConnBufferMemory(delta int64) {
 	m.connBufferMemDelta.Add(delta)
 }
 
+func (m *mockMemUsageProvider) MemoryToRelease() int64 {
+	return 0
+}
+
 // HandleHandshakeResp only panics for the first connections.
 func (handler *mockHsHandler) HandleHandshakeResp(ctx backend.ConnContext, resp *pnet.HandshakeResp) error {
 	if handler.handshakeResp != nil {

@@ -47,19 +47,19 @@ type BackendDialer interface {
 }
 
 type SQLServer struct {
-	listeners         []net.Listener
-	addrs             []string
-	logger            *zap.Logger
-	certMgr           *cert.CertManager
-	idMgr             *id.IDManager
-	connBufferUpdater connBufferMemoryUpdater
-	health            connAcceptor
-	hsHandler         backend.HandshakeHandler
-	cpt               capture.Capture
-	meter             backend.Meter
-	dialer            BackendDialer
-	wg                waitgroup.WaitGroup
-	cancelFunc        context.CancelFunc
+	listeners  []net.Listener
+	addrs      []string
+	logger     *zap.Logger
+	certMgr    *cert.CertManager
+	idMgr      *id.IDManager
+	connMemory connMemory
+	health     connAcceptor
+	hsHandler  backend.HandshakeHandler
+	cpt        capture.Capture
+	meter      backend.Meter
+	dialer     BackendDialer
+	wg         waitgroup.WaitGroup
+	cancelFunc context.CancelFunc
 	// shuttingDown is set at the beginning of PreClose. The connections report it to the clients
 	// on COM_PING, just like TiDB does.
 	shuttingDown atomic.Bool
@@ -74,31 +74,74 @@ type connAcceptor interface {
 	RejectConns() (bool, string)
 }
 
-type connBufferMemoryUpdater interface {
+// connMemory tracks the estimated memory of connections and reports how much to release.
+// Satisfied by *memory.MemManager.
+type connMemory interface {
 	UpdateConnBufferMemory(delta int64)
+	MemoryToRelease() int64
 }
 
-func estimateConnBufferMemDelta(bufferSize int) int64 {
-	if bufferSize == 0 {
-		bufferSize = pnet.DefaultConnBufferSize
+func (s *SQLServer) shedConnections(clients []*client.ClientConnection) {
+	if s.connMemory == nil || len(clients) == 0 {
+		return
 	}
-	// write buffer + read buffer
-	return int64(bufferSize * 2)
+	need := s.connMemory.MemoryToRelease()
+	if need == 0 {
+		return
+	}
+	// Most rounds finish during this pass, so later connections are not inspected.
+	outsideTxn, released := s.closeConns(clients, need, true)
+	// Connections already closed above are ignored by TryGracefulClose.
+	var inTxn int
+	if left := s.connMemory.MemoryToRelease(); left > 0 {
+		var mem int64
+		inTxn, mem = s.closeConns(clients, left, false)
+		released += mem
+	}
+	if outsideTxn+inTxn > 0 {
+		s.logger.Info("close connections to reduce memory",
+			zap.Int("outside_txn", outsideTxn),
+			zap.Int("in_txn", inTxn),
+			zap.Int64("released", released))
+	}
+}
+
+func (s *SQLServer) closeConns(conns []*client.ClientConnection, need int64, skipInTxn bool) (int, int64) {
+	closed := 0
+	var released int64
+	for _, conn := range conns {
+		if released >= need {
+			break
+		}
+		if skipInTxn && conn.InTxn() {
+			continue
+		}
+		if !conn.TryGracefulClose() {
+			continue
+		}
+		mem := conn.ReleaseEstimatedMem()
+		if mem > 0 {
+			s.connMemory.UpdateConnBufferMemory(-mem)
+			released += mem
+		}
+		closed++
+	}
+	return closed, released
 }
 
 // NewSQLServer creates a new SQLServer.
 func NewSQLServer(logger *zap.Logger, cfg *config.Config, certMgr *cert.CertManager, idMgr *id.IDManager, cpt capture.Capture,
-	meter backend.Meter, hsHandler backend.HandshakeHandler, connBufferUpdater connBufferMemoryUpdater, health connAcceptor) (*SQLServer, error) {
+	meter backend.Meter, hsHandler backend.HandshakeHandler, connMemory connMemory, health connAcceptor) (*SQLServer, error) {
 	var err error
 	s := &SQLServer{
-		logger:            logger,
-		certMgr:           certMgr,
-		idMgr:             idMgr,
-		connBufferUpdater: connBufferUpdater,
-		health:            health,
-		hsHandler:         hsHandler,
-		cpt:               cpt,
-		meter:             meter,
+		logger:     logger,
+		certMgr:    certMgr,
+		idMgr:      idMgr,
+		connMemory: connMemory,
+		health:     health,
+		hsHandler:  hsHandler,
+		cpt:        cpt,
+		meter:      meter,
 		mu: serverState{
 			clients: make(map[uint64]*client.ClientConnection),
 		},
@@ -210,6 +253,7 @@ func (s *SQLServer) monitorBackendConnections(ctx context.Context) {
 
 			// Do not hold the server lock while touching sockets. Closing a connection
 			// may concurrently remove it from s.mu.clients.
+			s.shedConnections(clients)
 			for _, conn := range clients {
 				conn.CheckBackend()
 			}
@@ -221,12 +265,6 @@ func (s *SQLServer) onConn(ctx context.Context, conn net.Conn, addr string) {
 	if s.rejectConn(conn) {
 		return
 	}
-
-	var (
-		connBufferUpdater  connBufferMemoryUpdater
-		connBufferMemDelta int64
-	)
-	connBufferUpdater = s.connBufferUpdater
 
 	tcpKeepAlive, logger, connID, clientConn := func() (bool, *zap.Logger, uint64, *client.ClientConnection) {
 		s.mu.Lock()
@@ -262,9 +300,9 @@ func (s *SQLServer) onConn(ctx context.Context, conn net.Conn, addr string) {
 				},
 			}, s.meter)
 		s.mu.clients[connID] = clientConn
-		connBufferMemDelta = estimateConnBufferMemDelta(s.mu.connBufferSize)
-		if connBufferUpdater != nil {
-			connBufferUpdater.UpdateConnBufferMemory(connBufferMemDelta)
+		if s.connMemory != nil {
+			connBufferMemDelta := clientConn.EstimatedMem()
+			s.connMemory.UpdateConnBufferMemory(connBufferMemDelta)
 		}
 		logger.Debug("new connection", zap.Bool("proxy-protocol", s.mu.proxyProtocol), zap.Bool("require_backend_tls", s.mu.requireBackendTLS))
 		return s.mu.tcpKeepAlive, logger, connID, clientConn
@@ -281,8 +319,10 @@ func (s *SQLServer) onConn(ctx context.Context, conn net.Conn, addr string) {
 		s.mu.Lock()
 		delete(s.mu.clients, connID)
 		s.mu.Unlock()
-		if connBufferUpdater != nil {
-			connBufferUpdater.UpdateConnBufferMemory(-connBufferMemDelta)
+		if s.connMemory != nil {
+			if mem := clientConn.ReleaseEstimatedMem(); mem > 0 {
+				s.connMemory.UpdateConnBufferMemory(-mem)
+			}
 		}
 
 		if err := clientConn.Close(); err != nil && !pnet.IsDisconnectError(err) {
