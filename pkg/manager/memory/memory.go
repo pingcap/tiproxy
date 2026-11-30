@@ -185,6 +185,41 @@ func (m *MemManager) LatestUsage() UsageSnapshot {
 	return snapshot
 }
 
+// MemoryToRelease returns how many bytes to release so estimated usage is no longer
+// above (1+rejectThreshold)/2. Zero means nothing needs to be released.
+// Only the proxy monitor goroutine calls this.
+func (m *MemManager) MemoryToRelease() int64 {
+	if m == nil {
+		return 0
+	}
+	snapshot := m.LatestUsage()
+	if !snapshot.Valid || snapshot.Limit == 0 || time.Since(snapshot.UpdateTime) > m.snapshotExpire {
+		return 0
+	}
+	// 0 disables memory admission. Do not close connections either.
+	rejectThreshold := m.highMemoryRejectThreshold()
+	if rejectThreshold == 0 {
+		return 0
+	}
+	adjusted := m.adjustUsageByConnBuffer(snapshot)
+	keep := float64(snapshot.Limit) * (1 + rejectThreshold) / 2
+	if float64(adjusted.Used) <= keep {
+		return 0
+	}
+	return int64(float64(adjusted.Used) - keep)
+}
+
+func (m *MemManager) highMemoryRejectThreshold() float64 {
+	if m == nil || m.cfgGetter == nil {
+		return 0
+	}
+	cfg := m.cfgGetter.GetConfig()
+	if cfg == nil {
+		return 0
+	}
+	return cfg.Proxy.HighMemoryUsageRejectThreshold
+}
+
 func (m *MemManager) UpdateConnBufferMemory(delta int64) {
 	if m == nil || delta == 0 {
 		return
@@ -216,14 +251,7 @@ func (m *MemManager) adjustUsageByConnBuffer(snapshot UsageSnapshot) UsageSnapsh
 }
 
 func (m *MemManager) ShouldRejectNewConn() (bool, UsageSnapshot, float64) {
-	if m == nil || m.cfgGetter == nil {
-		return false, UsageSnapshot{}, 0
-	}
-	cfg := m.cfgGetter.GetConfig()
-	if cfg == nil {
-		return false, UsageSnapshot{}, 0
-	}
-	threshold := cfg.Proxy.HighMemoryUsageRejectThreshold
+	threshold := m.highMemoryRejectThreshold()
 	if threshold == 0 {
 		return false, UsageSnapshot{}, 0
 	}
