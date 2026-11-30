@@ -319,9 +319,9 @@ func (mgr *BackendConnManager) getBackendIO(ctx context.Context, cctx ConnContex
 	// - One TiDB may be just shut down and another is just started but not ready yet
 	bctx, cancel := context.WithTimeout(ctx, mgr.config.ConnectTimeout)
 	ci := router.ClientInfo{}
-	if clientIO := mgr.clientIO.Load(); clientIO != nil {
-		ci.ClientAddr = (*clientIO).RemoteAddr()
-		ci.ProxyAddr = (*clientIO).ProxyAddr()
+	if clientIO := mgr.loadClientIO(); clientIO != nil {
+		ci.ClientAddr = clientIO.RemoteAddr()
+		ci.ProxyAddr = clientIO.ProxyAddr()
 	}
 	if addr, ok := cctx.Value(ConnContextKeyConnAddr).(string); ok {
 		_, port, splitErr := net.SplitHostPort(addr)
@@ -367,6 +367,11 @@ func (mgr *BackendConnManager) getBackendIO(ctx context.Context, cctx ConnContex
 			// And `RemoteAddr()` will return IP addr
 			backendIO := pnet.PacketIO(pnet.NewPacketIO(cn, mgr.logger, mgr.config.ConnBufferSize, pnet.WithRemoteAddr(addr, cn.RemoteAddr()), pnet.WithWrapError(ErrBackendConn)))
 			mgr.publishBackend(backendIO, backend)
+			// ForceClose during dial wakes the new socket inside publishBackend.
+			// Fail the attempt so the handshake does not continue on it.
+			if mgr.closeStatus.Load() >= statusClosing {
+				return nil, backoff.Permanent(ErrClosing)
+			}
 			mgr.applyHealthPolicy()
 			return backendIO, nil
 		},
@@ -397,7 +402,11 @@ func (mgr *BackendConnManager) getBackendIO(ctx context.Context, cctx ConnContex
 // ExecuteCmd forwards messages between the client and the backend.
 // If it finds that the session is ready for redirection, it migrates the session.
 func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command, err error) {
-	clientIO := *mgr.clientIO.Load()
+	clientIO := mgr.loadClientIO()
+	if clientIO == nil {
+		err = ErrClosing
+		return
+	}
 	startTime := time.Now()
 	var firstByte byte
 	var firstPktLen int
@@ -555,7 +564,10 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 // writeShutdownErr replies to the client with the same error as TiDB does when it's shutting down.
 // The connection is kept alive, so it returns a MySQL error rather than a connection error.
 func (mgr *BackendConnManager) writeShutdownErr() error {
-	clientIO := *mgr.clientIO.Load()
+	clientIO := mgr.loadClientIO()
+	if clientIO == nil {
+		return ErrClosing
+	}
 	myErr := mysql.NewDefaultError(mysql.ER_SERVER_SHUTDOWN)
 	if err := clientIO.WritePacket(pnet.MakeErrPacket(myErr), true); err != nil {
 		return err
@@ -697,7 +709,11 @@ func (mgr *BackendConnManager) tryRedirect(ctx context.Context) {
 		return
 	}
 	backendIO := snap.io
-	clientIO := *mgr.clientIO.Load()
+	clientIO := mgr.loadClientIO()
+	if clientIO == nil {
+		rs.err = ErrClosing
+		return
+	}
 	var sessionStates, sessionToken string
 	if sessionStates, sessionToken, rs.err = mgr.querySessionStates(backendIO); rs.err != nil {
 		// If the backend connection is closed, also close the client connection.
@@ -798,10 +814,10 @@ func (mgr *BackendConnManager) ForceClose() bool {
 		}
 	}
 	mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(SrcProxyQuit))
-	if clientIO := mgr.clientIO.Load(); clientIO != nil {
+	if clientIO := mgr.loadClientIO(); clientIO != nil {
 		// Interrupt in-flight I/O and let the normal connection teardown release buffers.
 		// Closing the PacketIO here may race with ExecuteCmd() flushing to the client.
-		if err := (*clientIO).GracefulClose(); err != nil && !pnet.IsDisconnectError(err) {
+		if err := clientIO.GracefulClose(); err != nil && !pnet.IsDisconnectError(err) {
 			mgr.logger.Warn("force close client IO error", zap.Error(err))
 		}
 	}
@@ -865,9 +881,10 @@ func (mgr *BackendConnManager) tryGracefulClose(ctx context.Context) {
 	}
 	mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(SrcProxyQuit))
 	// Closing clientIO will cause the whole connection to be closed.
-	clientIO := *mgr.clientIO.Load()
-	if err := clientIO.GracefulClose(); err != nil {
-		mgr.logger.Warn("graceful close client IO error", zap.Error(err))
+	if clientIO := mgr.loadClientIO(); clientIO != nil {
+		if err := clientIO.GracefulClose(); err != nil {
+			mgr.logger.Warn("graceful close client IO error", zap.Error(err))
+		}
 	}
 	mgr.closeStatus.CompareAndSwap(statusNotifyClose, statusClosing)
 }
@@ -905,9 +922,10 @@ func (mgr *BackendConnManager) checkBackendActive() {
 			zap.Error(err))
 		// A deadline from ForceClose must not replace SrcProxyQuit.
 		mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(SrcBackendNetwork))
-		clientIO := *mgr.clientIO.Load()
-		if err := clientIO.GracefulClose(); err != nil {
-			mgr.logger.Warn("graceful close client IO error", zap.Error(err))
+		if clientIO := mgr.loadClientIO(); clientIO != nil {
+			if err := clientIO.GracefulClose(); err != nil {
+				mgr.logger.Warn("graceful close client IO error", zap.Error(err))
+			}
 		}
 		mgr.closeStatus.CompareAndSwap(statusActive, statusClosing)
 	} else {
@@ -923,11 +941,11 @@ func (mgr *BackendConnManager) CheckBackend() {
 }
 
 func (mgr *BackendConnManager) ClientAddr() string {
-	clientIO := mgr.clientIO.Load()
+	clientIO := mgr.loadClientIO()
 	if clientIO == nil {
 		return ""
 	}
-	return (*clientIO).RemoteAddr().String()
+	return clientIO.RemoteAddr().String()
 }
 
 func (mgr *BackendConnManager) ServerAddr() string {
@@ -938,19 +956,19 @@ func (mgr *BackendConnManager) ServerAddr() string {
 }
 
 func (mgr *BackendConnManager) ClientInBytes() uint64 {
-	clientIO := mgr.clientIO.Load()
+	clientIO := mgr.loadClientIO()
 	if clientIO == nil {
 		return 0
 	}
-	return (*clientIO).InBytes()
+	return clientIO.InBytes()
 }
 
 func (mgr *BackendConnManager) ClientOutBytes() uint64 {
-	clientIO := mgr.clientIO.Load()
+	clientIO := mgr.loadClientIO()
 	if clientIO == nil {
 		return 0
 	}
-	return (*clientIO).OutBytes()
+	return clientIO.OutBytes()
 }
 
 func (mgr *BackendConnManager) QuitSource() ErrorSource {
@@ -1047,6 +1065,15 @@ func (mgr *BackendConnManager) publishBackend(io pnet.PacketIO, backend router.B
 			mgr.logger.Warn("force close newly connected backend IO error", zap.Error(err))
 		}
 	}
+}
+
+// loadClientIO returns the client PacketIO published by Connect.
+func (mgr *BackendConnManager) loadClientIO() pnet.PacketIO {
+	clientIO := mgr.clientIO.Load()
+	if clientIO == nil {
+		return nil
+	}
+	return *clientIO
 }
 
 func (mgr *BackendConnManager) loadBackendIO() pnet.PacketIO {

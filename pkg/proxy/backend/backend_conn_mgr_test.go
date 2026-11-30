@@ -1017,7 +1017,7 @@ func TestPingDuringShutdown(t *testing.T) {
 			proxy: func(_, _ pnet.PacketIO) error {
 				backendIO := ts.mp.loadBackendIO()
 				backendOutBytes := backendIO.OutBytes()
-				(*ts.mp.clientIO.Load()).ResetSequence()
+				ts.mp.loadClientIO().ResetSequence()
 				cmd, err := ts.mp.ExecuteCmd(context.Background())
 				require.Equal(t, pnet.ComPing, cmd)
 				require.True(t, pnet.IsMySQLError(err))
@@ -1240,6 +1240,62 @@ func TestForceCloseBackendPublishedLater(t *testing.T) {
 	mgr.publishBackend(io, nil)
 	require.EqualValues(t, 1, io.gracefulCloseCnt.Load())
 	require.Zero(t, io.closeCnt.Load())
+}
+
+func TestGetBackendIOForceCloseDuringDial(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce, releaseOnce sync.Once
+	releaseDial := func() { releaseOnce.Do(func() { close(release) }) }
+	rt := router.NewStaticRouter([]string{"tidb-a.test:4000"})
+	handler := &CustomHandshakeHandler{
+		getRouter: func(ctx ConnContext, resp *pnet.HandshakeResp) (router.Router, error) {
+			return rt, nil
+		},
+	}
+	mgr := NewBackendConnManager(zap.NewNop(), handler, nil, 1, &BCConfig{
+		ConnectTimeout: time.Second,
+		DialTimeout:    time.Second,
+		DialContext: func(ctx context.Context, backendInst router.BackendInst, addr string) (net.Conn, error) {
+			enteredOnce.Do(func() { close(entered) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			client, peer := net.Pipe()
+			_ = peer.Close()
+			return client, nil
+		},
+	}, nil)
+	defer func() {
+		releaseDial()
+		require.NoError(t, mgr.Close())
+	}()
+
+	type dialResult struct {
+		io  pnet.PacketIO
+		err error
+	}
+	resCh := make(chan dialResult, 1)
+	go func() {
+		io, err := mgr.getBackendIO(context.Background(), mgr, nil)
+		resCh <- dialResult{io: io, err: err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("dial did not start")
+	}
+	require.True(t, mgr.ForceClose())
+	releaseDial()
+	select {
+	case res := <-resCh:
+		require.ErrorIs(t, res.err, ErrClosing)
+		require.Nil(t, res.io)
+	case <-time.After(time.Second):
+		t.Fatal("getBackendIO returned the backend dialed after force close")
+	}
 }
 
 func TestHandlerReturnError(t *testing.T) {
