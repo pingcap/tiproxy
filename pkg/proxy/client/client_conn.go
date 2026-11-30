@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
-	"sync/atomic"
 
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/pkg/metrics"
@@ -25,8 +24,6 @@ type ClientConnection struct {
 	connMgr           *backend.BackendConnManager
 	// estimatedMem is the buffer memory charged when the connection was accepted.
 	estimatedMem int64
-	// memCharged is cleared when that charge is returned to connMemory.
-	memCharged atomic.Bool
 }
 
 func NewClientConnection(logger *zap.Logger, conn net.Conn, frontendTLSConfig *tls.Config, backendTLSConfig *tls.Config,
@@ -39,7 +36,7 @@ func NewClientConnection(logger *zap.Logger, conn net.Conn, frontendTLSConfig *t
 		opts = append(opts, pnet.WithProxy)
 	}
 	pkt := pnet.NewPacketIO(conn, logger, bcConfig.ConnBufferSize, opts...)
-	cc := &ClientConnection{
+	return &ClientConnection{
 		logger:            logger,
 		frontendTLSConfig: frontendTLSConfig,
 		backendTLSConfig:  backendTLSConfig,
@@ -47,22 +44,11 @@ func NewClientConnection(logger *zap.Logger, conn net.Conn, frontendTLSConfig *t
 		connMgr:           bemgr,
 		estimatedMem:      estimatedConnMem(bcConfig.ConnBufferSize),
 	}
-	cc.memCharged.Store(true)
-	return cc
 }
 
 // EstimatedMem returns the buffer memory recorded for this connection at accept time.
 func (cc *ClientConnection) EstimatedMem() int64 {
 	if cc == nil {
-		return 0
-	}
-	return cc.estimatedMem
-}
-
-// ReleaseEstimatedMem returns the accept-time charge once.
-// Idle shedding and connection teardown both return it, and only the first call does.
-func (cc *ClientConnection) ReleaseEstimatedMem() int64 {
-	if cc == nil || !cc.memCharged.CompareAndSwap(true, false) {
 		return 0
 	}
 	return cc.estimatedMem
@@ -117,12 +103,9 @@ func (cc *ClientConnection) GracefulClose() {
 	cc.connMgr.GracefulClose()
 }
 
-// TryGracefulClose requests a graceful close without blocking.
-func (cc *ClientConnection) TryGracefulClose() bool {
-	if cc == nil || cc.connMgr == nil {
-		return false
-	}
-	return cc.connMgr.TryGracefulClose()
+// ForceClose interrupts I/O without waiting for a command or transaction to finish.
+func (cc *ClientConnection) ForceClose() bool {
+	return cc.connMgr.ForceClose()
 }
 
 // InTxn reports whether the session is in a transaction.

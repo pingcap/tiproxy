@@ -81,52 +81,55 @@ type connMemory interface {
 	MemoryToRelease() int64
 }
 
-func (s *SQLServer) shedConnections(clients []*client.ClientConnection) {
+type memoryConn interface {
+	CheckBackend()
+	EstimatedMem() int64
+	InTxn() bool
+	ForceClose() bool
+}
+
+func (s *SQLServer) shedConnections(clients []memoryConn) {
 	if s.connMemory == nil || len(clients) == 0 {
 		return
 	}
 	need := s.connMemory.MemoryToRelease()
-	if need == 0 {
+	if need <= 0 {
 		return
 	}
 	// Most rounds finish during this pass, so later connections are not inspected.
-	outsideTxn, released := s.closeConns(clients, need, true)
-	// Connections already closed above are ignored by TryGracefulClose.
+	outsideTxn, selected := s.closeConns(clients, need, true)
+	// Connections already closed above are ignored by ForceClose.
 	var inTxn int
-	if left := s.connMemory.MemoryToRelease(); left > 0 {
+	if left := need - selected; left > 0 {
 		var mem int64
 		inTxn, mem = s.closeConns(clients, left, false)
-		released += mem
+		selected += mem
 	}
 	if outsideTxn+inTxn > 0 {
 		s.logger.Info("close connections to reduce memory",
 			zap.Int("outside_txn", outsideTxn),
 			zap.Int("in_txn", inTxn),
-			zap.Int64("released", released))
+			zap.Int64("estimated_memory_to_release", selected))
 	}
 }
 
-func (s *SQLServer) closeConns(conns []*client.ClientConnection, need int64, skipInTxn bool) (int, int64) {
+func (s *SQLServer) closeConns(conns []memoryConn, need int64, skipInTxn bool) (int, int64) {
 	closed := 0
-	var released int64
+	var selected int64
 	for _, conn := range conns {
-		if released >= need {
+		if selected >= need {
 			break
 		}
 		if skipInTxn && conn.InTxn() {
 			continue
 		}
-		if !conn.TryGracefulClose() {
+		if !conn.ForceClose() {
 			continue
 		}
-		mem := conn.ReleaseEstimatedMem()
-		if mem > 0 {
-			s.connMemory.UpdateConnBufferMemory(-mem)
-			released += mem
-		}
+		selected += conn.EstimatedMem()
 		closed++
 	}
-	return closed, released
+	return closed, selected
 }
 
 // NewSQLServer creates a new SQLServer.
@@ -245,7 +248,7 @@ func (s *SQLServer) monitorBackendConnections(ctx context.Context) {
 			return
 		case <-ticker.C:
 			s.mu.RLock()
-			clients := make([]*client.ClientConnection, 0, len(s.mu.clients))
+			clients := make([]memoryConn, 0, len(s.mu.clients))
 			for _, conn := range s.mu.clients {
 				clients = append(clients, conn)
 			}
@@ -319,16 +322,13 @@ func (s *SQLServer) onConn(ctx context.Context, conn net.Conn, addr string) {
 		s.mu.Lock()
 		delete(s.mu.clients, connID)
 		s.mu.Unlock()
-		if s.connMemory != nil {
-			if mem := clientConn.ReleaseEstimatedMem(); mem > 0 {
-				s.connMemory.UpdateConnBufferMemory(-mem)
-			}
-		}
-
 		if err := clientConn.Close(); err != nil && !pnet.IsDisconnectError(err) {
 			logger.Error("close connection fails", zap.Error(err))
 		} else {
 			logger.Debug("connection closed")
+		}
+		if s.connMemory != nil {
+			s.connMemory.UpdateConnBufferMemory(-clientConn.EstimatedMem())
 		}
 		metrics.ConnGauge.Dec()
 	}()
