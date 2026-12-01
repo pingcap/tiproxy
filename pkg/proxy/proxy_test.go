@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"github.com/pingcap/tiproxy/pkg/proxy/client"
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 func TestCreateConn(t *testing.T) {
@@ -125,9 +127,6 @@ func TestTrackConnBufferMemDelta(t *testing.T) {
 	}
 	require.NoError(t, certManager.Init(cfg, lg, nil))
 	memUsage := &mockMemUsageProvider{}
-<<<<<<< HEAD
-	server, err := NewSQLServer(lg, cfg, certManager, id.NewIDManager(), nil, &mockHsHandler{}, memUsage, memUsage)
-=======
 	closeStarted, finishClose := make(chan struct{}), make(chan struct{})
 	var finishOnce sync.Once
 	finish := func() { finishOnce.Do(func() { close(finishClose) }) }
@@ -136,8 +135,7 @@ func TestTrackConnBufferMemDelta(t *testing.T) {
 		<-finishClose
 		return nil
 	}}
-	server, err := NewSQLServer(lg, cfg, certManager, id.NewIDManager(), nil, nil, handler, memUsage, memUsage)
->>>>>>> b3fe82de (*: Close connections when memory keeps growing after rejecting connections (#1451))
+	server, err := NewSQLServer(lg, cfg, certManager, id.NewIDManager(), nil, handler, memUsage, memUsage)
 	require.NoError(t, err)
 	server.Run(context.Background(), nil)
 	defer func() {
@@ -429,11 +427,7 @@ func TestRecoverPanic(t *testing.T) {
 type mockHsHandler struct {
 	backend.DefaultHandshakeHandler
 	handshakeResp func(ctx backend.ConnContext, _ *pnet.HandshakeResp) error
-<<<<<<< HEAD
-=======
-	getRouter     func(ctx backend.ConnContext, _ *pnet.HandshakeResp) (router.Router, error)
 	onConnClose   func(backend.ConnContext, backend.ErrorSource) error
->>>>>>> b3fe82de (*: Close connections when memory keeps growing after rejecting connections (#1451))
 }
 
 type mockMemUsageProvider struct {

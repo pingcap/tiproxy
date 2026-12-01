@@ -40,19 +40,6 @@ type serverState struct {
 }
 
 type SQLServer struct {
-<<<<<<< HEAD
-	listeners         []net.Listener
-	addrs             []string
-	logger            *zap.Logger
-	certMgr           *cert.CertManager
-	idMgr             *id.IDManager
-	connBufferUpdater connBufferMemoryUpdater
-	health            connAcceptor
-	hsHandler         backend.HandshakeHandler
-	cpt               capture.Capture
-	wg                waitgroup.WaitGroup
-	cancelFunc        context.CancelFunc
-=======
 	listeners  []net.Listener
 	addrs      []string
 	logger     *zap.Logger
@@ -62,11 +49,8 @@ type SQLServer struct {
 	health     connAcceptor
 	hsHandler  backend.HandshakeHandler
 	cpt        capture.Capture
-	meter      backend.Meter
-	dialer     BackendDialer
 	wg         waitgroup.WaitGroup
 	cancelFunc context.CancelFunc
->>>>>>> b3fe82de (*: Close connections when memory keeps growing after rejecting connections (#1451))
 	// shuttingDown is set at the beginning of PreClose. The connections report it to the clients
 	// on COM_PING, just like TiDB does.
 	shuttingDown atomic.Bool
@@ -141,19 +125,7 @@ func (s *SQLServer) closeConns(conns []memoryConn, need int64, skipInTxn bool) (
 
 // NewSQLServer creates a new SQLServer.
 func NewSQLServer(logger *zap.Logger, cfg *config.Config, certMgr *cert.CertManager, idMgr *id.IDManager, cpt capture.Capture,
-<<<<<<< HEAD
-	hsHandler backend.HandshakeHandler, connBufferUpdater connBufferMemoryUpdater, health connAcceptor) (*SQLServer, error) {
-	var err error
-	s := &SQLServer{
-		logger:            logger,
-		certMgr:           certMgr,
-		idMgr:             idMgr,
-		connBufferUpdater: connBufferUpdater,
-		health:            health,
-		hsHandler:         hsHandler,
-		cpt:               cpt,
-=======
-	meter backend.Meter, hsHandler backend.HandshakeHandler, connMemory connMemory, health connAcceptor) (*SQLServer, error) {
+	hsHandler backend.HandshakeHandler, connMemory connMemory, health connAcceptor) (*SQLServer, error) {
 	var err error
 	s := &SQLServer{
 		logger:     logger,
@@ -163,8 +135,6 @@ func NewSQLServer(logger *zap.Logger, cfg *config.Config, certMgr *cert.CertMana
 		health:     health,
 		hsHandler:  hsHandler,
 		cpt:        cpt,
-		meter:      meter,
->>>>>>> b3fe82de (*: Close connections when memory keeps growing after rejecting connections (#1451))
 		mu: serverState{
 			clients: make(map[uint64]*client.ClientConnection),
 		},

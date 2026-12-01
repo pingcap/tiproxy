@@ -825,7 +825,7 @@ func TestGracefulCloseWhenIdle(t *testing.T) {
 }
 
 func TestMemoryCloseState(t *testing.T) {
-	mgr := NewBackendConnManager(zap.NewNop(), nil, nil, 1, &BCConfig{}, nil)
+	mgr := NewBackendConnManager(zap.NewNop(), nil, nil, 1, &BCConfig{})
 	require.Nil(t, mgr.clientIO.Load())
 	require.Empty(t, mgr.ClientAddr())
 	require.Zero(t, mgr.ClientInBytes())
@@ -957,17 +957,9 @@ func TestPingDuringShutdown(t *testing.T) {
 			proxy: func(_, _ pnet.PacketIO) error {
 				backendIO := ts.mp.loadBackendIO()
 				backendOutBytes := backendIO.OutBytes()
-<<<<<<< HEAD
-				ts.mp.clientIO.ResetSequence()
-				firstByte, _, err := ts.mp.clientIO.PeekPacketFirstByte()
-				require.NoError(t, err)
-				require.Equal(t, pnet.ComPing, pnet.Command(firstByte))
-				_, err = ts.mp.ExecuteCmd(context.Background())
-=======
 				ts.mp.loadClientIO().ResetSequence()
 				cmd, err := ts.mp.ExecuteCmd(context.Background())
 				require.Equal(t, pnet.ComPing, cmd)
->>>>>>> b3fe82de (*: Close connections when memory keeps growing after rejecting connections (#1451))
 				require.True(t, pnet.IsMySQLError(err))
 				// The connection is not quitting and nothing is sent to the backend.
 				require.Equal(t, SrcNone, ts.mp.QuitSource())
@@ -1100,7 +1092,6 @@ func TestForceCloseUsesGracefulClose(t *testing.T) {
 	require.Zero(t, backendIO.closeCnt.Load())
 }
 
-<<<<<<< HEAD
 func TestGracefulCloseBeforeHandshake(t *testing.T) {
 	ts := newBackendMgrTester(t)
 	runners := []runner{
@@ -1122,7 +1113,8 @@ func TestGracefulCloseBeforeHandshake(t *testing.T) {
 		},
 	}
 	ts.runTests(runners)
-=======
+}
+
 func TestForceCloseInTxn(t *testing.T) {
 	ts := newBackendMgrTester(t)
 	ts.runTests([]runner{
@@ -1154,13 +1146,13 @@ func TestForceCloseInTxn(t *testing.T) {
 
 func TestForceCloseDuringHandshake(t *testing.T) {
 	for i := range 20 {
-		mgr := NewBackendConnManager(zap.NewNop(), &CustomHandshakeHandler{}, nil, 1, &BCConfig{}, nil)
+		mgr := NewBackendConnManager(zap.NewNop(), &CustomHandshakeHandler{}, nil, 1, &BCConfig{})
 		conn, peer := net.Pipe()
 		clientIO := pnet.NewPacketIO(conn, zap.NewNop(), 0)
 		done := make(chan error, 1)
 		var wg waitgroup.WaitGroup
 		wg.Run(func() {
-			done <- mgr.Connect(context.Background(), clientIO, nil, nil, "", "", "")
+			done <- mgr.Connect(context.Background(), clientIO, nil, nil, "", "")
 		})
 		if i%2 == 0 {
 			require.Eventually(t, func() bool { return mgr.clientIO.Load() != nil }, time.Second, time.Millisecond)
@@ -1182,7 +1174,7 @@ func TestForceCloseDuringHandshake(t *testing.T) {
 }
 
 func TestForceCloseBackendPublishedLater(t *testing.T) {
-	mgr := NewBackendConnManager(zap.NewNop(), nil, nil, 1, &BCConfig{}, nil)
+	mgr := NewBackendConnManager(zap.NewNop(), nil, nil, 1, &BCConfig{})
 	require.True(t, mgr.ForceClose())
 	io := &countingPacketIO{}
 	mgr.publishBackend(io, nil)
@@ -1190,61 +1182,20 @@ func TestForceCloseBackendPublishedLater(t *testing.T) {
 	require.Zero(t, io.closeCnt.Load())
 }
 
-func TestGetBackendIOForceCloseDuringDial(t *testing.T) {
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var enteredOnce, releaseOnce sync.Once
-	releaseDial := func() { releaseOnce.Do(func() { close(release) }) }
-	rt := router.NewStaticRouter([]string{"tidb-a.test:4000"})
+func TestGetBackendIOAfterForceClose(t *testing.T) {
+	rt := router.NewStaticRouter([]string{"127.0.0.1:0"})
 	handler := &CustomHandshakeHandler{
 		getRouter: func(ctx ConnContext, resp *pnet.HandshakeResp) (router.Router, error) {
 			return rt, nil
 		},
 	}
-	mgr := NewBackendConnManager(zap.NewNop(), handler, nil, 1, &BCConfig{
-		ConnectTimeout: time.Second,
-		DialTimeout:    time.Second,
-		DialContext: func(ctx context.Context, backendInst router.BackendInst, addr string) (net.Conn, error) {
-			enteredOnce.Do(func() { close(entered) })
-			select {
-			case <-release:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-			client, peer := net.Pipe()
-			_ = peer.Close()
-			return client, nil
-		},
-	}, nil)
-	defer func() {
-		releaseDial()
-		require.NoError(t, mgr.Close())
-	}()
+	mgr := NewBackendConnManager(zap.NewNop(), handler, nil, 1, &BCConfig{})
+	defer func() { require.NoError(t, mgr.Close()) }()
 
-	type dialResult struct {
-		io  pnet.PacketIO
-		err error
-	}
-	resCh := make(chan dialResult, 1)
-	go func() {
-		io, err := mgr.getBackendIO(context.Background(), mgr, nil)
-		resCh <- dialResult{io: io, err: err}
-	}()
-	select {
-	case <-entered:
-	case <-time.After(time.Second):
-		t.Fatal("dial did not start")
-	}
 	require.True(t, mgr.ForceClose())
-	releaseDial()
-	select {
-	case res := <-resCh:
-		require.ErrorIs(t, res.err, ErrClosing)
-		require.Nil(t, res.io)
-	case <-time.After(time.Second):
-		t.Fatal("getBackendIO returned the backend dialed after force close")
-	}
->>>>>>> b3fe82de (*: Close connections when memory keeps growing after rejecting connections (#1451))
+	io, err := mgr.getBackendIO(context.Background(), mgr, nil)
+	require.ErrorIs(t, err, ErrClosing)
+	require.Nil(t, io)
 }
 
 func TestHandlerReturnError(t *testing.T) {

@@ -301,37 +301,16 @@ func (mgr *BackendConnManager) getBackendIO(ctx context.Context, cctx ConnContex
 	// - The TiDB instances may not be initialized yet
 	// - One TiDB may be just shut down and another is just started but not ready yet
 	bctx, cancel := context.WithTimeout(ctx, mgr.config.ConnectTimeout)
-<<<<<<< HEAD
 	selector := r.GetBackendSelector()
-=======
-	ci := router.ClientInfo{}
-	if clientIO := mgr.loadClientIO(); clientIO != nil {
-		ci.ClientAddr = clientIO.RemoteAddr()
-		ci.ProxyAddr = clientIO.ProxyAddr()
-	}
-	if addr, ok := cctx.Value(ConnContextKeyConnAddr).(string); ok {
-		_, port, splitErr := net.SplitHostPort(addr)
-		if splitErr != nil {
-			mgr.logger.Error("checking port failed", zap.String("listener_addr", addr), zap.Error(splitErr))
-		} else {
-			ci.ListenerPort = port
-		}
-	}
-	selector := r.GetBackendSelector(ci)
->>>>>>> b3fe82de (*: Close connections when memory keeps growing after rejecting connections (#1451))
 	startTime := time.Now()
 	var addr string
 	var backend router.BackendInst
 	var origErr error
 	io, err := backoff.RetryNotifyWithData(
 		func() (pnet.PacketIO, error) {
-<<<<<<< HEAD
-=======
 			if mgr.closeStatus.Load() >= statusClosing {
 				return nil, backoff.Permanent(ErrClosing)
 			}
-			retryCount++
->>>>>>> b3fe82de (*: Close connections when memory keeps growing after rejecting connections (#1451))
 			addr = ""
 			// Try to connect to all backup backends one by one.
 			if backend, err = selector.Next(); err == router.ErrNoBackend {
@@ -468,16 +447,7 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 	var holdRequest bool
 	snap := mgr.backendSnap.Load()
 	backendIO := snap.io
-<<<<<<< HEAD
-	holdRequest, err = mgr.cmdProcessor.executeCmd(request, mgr.clientIO, backendIO, waitingRedirect, streamingForward)
-=======
-	if cmd == pnet.ComStmtPrepare {
-		mgr.cmdProcessor.prepareEndHook = func(id uint32) {
-			stmtID = id
-		}
-	}
 	holdRequest, err = mgr.cmdProcessor.executeCmd(request, clientIO, backendIO, waitingRedirect, streamingForward)
->>>>>>> b3fe82de (*: Close connections when memory keeps growing after rejecting connections (#1451))
 	if !holdRequest {
 		addCmdMetrics(cmd, backendIO.RemoteAddr().String(), startTime)
 		mgr.updateTraffic(backendIO, snap.backend)
@@ -679,13 +649,8 @@ func (mgr *BackendConnManager) tryRedirect(ctx context.Context) {
 		if errors.Is(rs.err, net.ErrClosed) || pnet.IsDisconnectError(rs.err) || errors.Is(rs.err, os.ErrDeadlineExceeded) {
 			// ForceClose stores SrcProxyQuit before it wakes this read. Do not replace that source.
 			mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(SrcBackendNetwork))
-<<<<<<< HEAD
-			if ignoredErr := mgr.clientIO.GracefulClose(); ignoredErr != nil {
-				mgr.logger.Warn("graceful close client IO error", zap.Stringer("client_addr", mgr.clientIO.RemoteAddr()), zap.Error(ignoredErr))
-=======
 			if ignoredErr := clientIO.GracefulClose(); ignoredErr != nil {
 				mgr.logger.Warn("graceful close client IO error", zap.Error(ignoredErr))
->>>>>>> b3fe82de (*: Close connections when memory keeps growing after rejecting connections (#1451))
 			}
 		}
 		return
@@ -835,15 +800,10 @@ func (mgr *BackendConnManager) tryGracefulClose(ctx context.Context) {
 	}
 	mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(SrcProxyQuit))
 	// Closing clientIO will cause the whole connection to be closed.
-<<<<<<< HEAD
-	if err := mgr.clientIO.GracefulClose(); err != nil {
-		mgr.logger.Warn("graceful close client IO error", zap.Stringer("client_addr", mgr.clientIO.RemoteAddr()), zap.Error(err))
-=======
 	if clientIO := mgr.loadClientIO(); clientIO != nil {
 		if err := clientIO.GracefulClose(); err != nil {
 			mgr.logger.Warn("graceful close client IO error", zap.Error(err))
 		}
->>>>>>> b3fe82de (*: Close connections when memory keeps growing after rejecting connections (#1451))
 	}
 	mgr.closeStatus.CompareAndSwap(statusNotifyClose, statusClosing)
 }
@@ -876,21 +836,16 @@ func (mgr *BackendConnManager) checkBackendActive() {
 	active, err := backendIO.IsPeerActive()
 	if !active {
 		mgr.logger.Info("backend connection is closed, close client connection",
-			zap.Stringer("client_addr", mgr.clientIO.RemoteAddr()),
+			zap.String("client_addr", mgr.ClientAddr()),
 			zap.Stringer("backend_addr", backendIO.RemoteAddr()),
 			zap.Bool("backend_healthy", snap.backend.Healthy()),
 			zap.Error(err))
 		// A deadline from ForceClose must not replace SrcProxyQuit.
 		mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(SrcBackendNetwork))
-<<<<<<< HEAD
-		if err := mgr.clientIO.GracefulClose(); err != nil {
-			mgr.logger.Warn("graceful close client IO error", zap.Stringer("client_addr", mgr.clientIO.RemoteAddr()), zap.Error(err))
-=======
 		if clientIO := mgr.loadClientIO(); clientIO != nil {
 			if err := clientIO.GracefulClose(); err != nil {
 				mgr.logger.Warn("graceful close client IO error", zap.Error(err))
 			}
->>>>>>> b3fe82de (*: Close connections when memory keeps growing after rejecting connections (#1451))
 		}
 		mgr.closeStatus.CompareAndSwap(statusActive, statusClosing)
 	} else {
