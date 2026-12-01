@@ -937,11 +937,8 @@ func (mgr *BackendConnManager) resume(ctx context.Context) error {
 		mgr.handshakeHandler.OnHandshake(mgr, newBackendIO.RemoteAddr().String(), err, Error2Source(err))
 	}
 	if err != nil {
-		if ignoredErr := newBackendIO.Close(); ignoredErr != nil && !pnet.IsDisconnectError(ignoredErr) {
-			mgr.logger.Error("close new backend connection failed", zap.Error(ignoredErr))
-		}
-		// backendIO has been set in getBackendIO, if second handshake failed, set it to nil.
-		mgr.backendIO.Store(nil)
+		// getBackendIO registered the connection on the new backend. Keep backendIO
+		// until Close so it can close the socket and remove the right router entry.
 		return err
 	}
 	mgr.inBytes, mgr.inPackets, mgr.outBytes, mgr.outPackets = 0, 0, 0, 0

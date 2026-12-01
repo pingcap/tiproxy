@@ -46,6 +46,9 @@ cmd_%: SOURCE=$(patsubst cmd_%,./cmd/%,$@)
 cmd_%:
 	go build $(BUILDFLAGS) -o $(OUTPUT) $(SOURCE)
 
+# golangci-lint v1.61.0 uses x/tools v0.24.0, which requires an older Go toolchain.
+lint golangci-lint: export GOTOOLCHAIN := go1.23.12
+
 golangci-lint:
 	GOBIN=$(GOBIN) go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.61.0
 

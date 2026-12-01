@@ -1448,6 +1448,67 @@ func TestNormalPause(t *testing.T) {
 	ts.runTests(runners)
 }
 
+func TestFailedResumeRemovesRouterConnection(t *testing.T) {
+	ts := newBackendMgrTester(t)
+	rt := router.NewScoreBasedRouter(ts.lg, router.WithPauseEnabled())
+	t.Cleanup(rt.Close)
+	ts.closed = true // This test uses the real router instead of a mock event receiver.
+	t.Cleanup(func() {
+		require.NoError(t, ts.mp.Close())
+	})
+
+	addr := ts.tc.backendListener.Addr().String()
+	updateHealth := func(status router.BackendStatus) {
+		rt.OnBackendChanged(map[string]*router.BackendHealth{addr: {Status: status}}, nil)
+	}
+	updateHealth(router.StatusHealthy)
+	ts.mp.handler.getRouter = func(ConnContext, *pnet.HandshakeResp) (router.Router, error) {
+		return rt, nil
+	}
+
+	ts.runTests([]runner{
+		{
+			client: ts.mc.authenticate,
+			proxy: func(clientIO, _ *pnet.PacketIO) error {
+				return ts.mp.Connect(context.Background(), clientIO, ts.mp.frontendTLSConfig, ts.mp.backendTLSConfig)
+			},
+			backend: ts.handshake4Backend,
+		},
+		{
+			proxy: func(_, _ *pnet.PacketIO) error {
+				updateHealth(router.StatusCannotConnect)
+				require.Eventually(t, func() bool {
+					ts.mp.processLock.Lock()
+					defer ts.mp.processLock.Unlock()
+					return ts.mp.backendIO.Load() == nil
+				}, time.Second, 10*time.Millisecond)
+				return nil
+			},
+			backend: func(packetIO *pnet.PacketIO) error {
+				ts.mb.respondType = responseTypeResultSet
+				return ts.mb.respond(packetIO)
+			},
+		},
+		{
+			proxy: func(_, _ *pnet.PacketIO) error {
+				updateHealth(router.StatusHealthy)
+				require.Error(t, ts.mp.ExecuteCmd(context.Background(), []byte{byte(pnet.ComQuery)}))
+				require.NoError(t, ts.mp.Close())
+				require.Zero(t, rt.ConnCount())
+				return nil
+			},
+			backend: func(packetIO *pnet.PacketIO) error {
+				if err := ts.handshake4Backend(packetIO); err != nil {
+					return err
+				}
+				// Reject SET SESSION_STATES after successful TCP dial and authentication.
+				ts.mb.respondType = responseTypeErr
+				return ts.mb.respond(ts.tc.backendIO)
+			},
+		},
+	})
+}
+
 // Test that paused session can be closed normally.
 func TestPausedSessionClose(t *testing.T) {
 	ts := newBackendMgrTester(t)
