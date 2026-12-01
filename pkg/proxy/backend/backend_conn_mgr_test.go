@@ -900,6 +900,33 @@ func TestGracefulCloseWhenIdle(t *testing.T) {
 	ts.runTests(runners)
 }
 
+func TestMemoryCloseState(t *testing.T) {
+	mgr := NewBackendConnManager(zap.NewNop(), nil, nil, 1, &BCConfig{}, nil)
+	require.Nil(t, mgr.clientIO.Load())
+	require.Empty(t, mgr.ClientAddr())
+	require.Zero(t, mgr.ClientInBytes())
+	require.Zero(t, mgr.ClientOutBytes())
+	require.False(t, mgr.InTxn())
+	mgr.cmdProcessor.serverStatus = StatusInTrans
+	require.True(t, mgr.InTxn())
+	mgr.cmdProcessor.serverStatus = 0
+	mgr.cmdProcessor.preparedStmtStatus[1] = StatusPrepareWaitFetch
+	require.True(t, mgr.InTxn())
+	delete(mgr.cmdProcessor.preparedStmtStatus, 1)
+	mgr.processLock.Lock()
+	require.True(t, mgr.InTxn())
+	mgr.processLock.Unlock()
+	mgr.readingCmd.Store(true)
+	require.True(t, mgr.InTxn())
+	mgr.readingCmd.Store(false)
+	// Memory pressure can force a connection still waiting for graceful close.
+	mgr.GracefulClose()
+	require.Equal(t, statusNotifyClose, mgr.closeStatus.Load())
+	require.True(t, mgr.ForceClose())
+	require.Equal(t, statusClosing, mgr.closeStatus.Load())
+	require.False(t, mgr.ForceClose())
+}
+
 func TestGracefulCloseWhenActive(t *testing.T) {
 	ts := newBackendMgrTester(t)
 	runners := []runner{
@@ -990,7 +1017,7 @@ func TestPingDuringShutdown(t *testing.T) {
 			proxy: func(_, _ pnet.PacketIO) error {
 				backendIO := ts.mp.loadBackendIO()
 				backendOutBytes := backendIO.OutBytes()
-				ts.mp.clientIO.ResetSequence()
+				ts.mp.loadClientIO().ResetSequence()
 				cmd, err := ts.mp.ExecuteCmd(context.Background())
 				require.Equal(t, pnet.ComPing, cmd)
 				require.True(t, pnet.IsMySQLError(err))
@@ -1129,7 +1156,8 @@ func TestForceCloseUsesGracefulClose(t *testing.T) {
 	mgr := NewBackendConnManager(zap.NewNop(), &DefaultHandshakeHandler{}, nil, 1, &BCConfig{}, nil)
 	clientIO := &countingPacketIO{}
 	backendIO := &countingPacketIO{}
-	mgr.clientIO = clientIO
+	clientPkt := pnet.PacketIO(clientIO)
+	mgr.clientIO.Store(&clientPkt)
 	mgr.backendSnap.Store(&backendSnap{io: backendIO})
 
 	require.True(t, mgr.ForceClose())
@@ -1145,6 +1173,129 @@ func TestForceCloseUsesGracefulClose(t *testing.T) {
 	require.Zero(t, clientIO.closeCnt.Load())
 	require.EqualValues(t, 1, backendIO.gracefulCloseCnt.Load())
 	require.Zero(t, backendIO.closeCnt.Load())
+}
+
+func TestForceCloseInTxn(t *testing.T) {
+	ts := newBackendMgrTester(t)
+	ts.runTests([]runner{
+		{client: ts.mc.authenticate, proxy: ts.firstHandshake4Proxy, backend: ts.handshake4Backend},
+		{client: ts.mc.request, proxy: ts.forwardCmd4Proxy, backend: ts.startTxn4Backend},
+		{proxy: func(_, _ pnet.PacketIO) error {
+			ts.mp.GracefulClose()
+			require.Equal(t, statusNotifyClose, ts.mp.closeStatus.Load())
+			done := make(chan error, 1)
+			var wg waitgroup.WaitGroup
+			wg.Run(func() {
+				_, err := ts.mp.ExecuteCmd(context.Background())
+				done <- err
+			})
+			require.True(t, ts.mp.ForceClose())
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(time.Second):
+				t.Fatal("force close waited for the transaction to finish")
+			}
+			wg.Wait()
+			require.Equal(t, statusClosing, ts.mp.closeStatus.Load())
+			require.Equal(t, SrcProxyQuit, ts.mp.QuitSource())
+			return nil
+		}},
+	})
+}
+
+func TestForceCloseDuringHandshake(t *testing.T) {
+	for i := range 20 {
+		mgr := NewBackendConnManager(zap.NewNop(), &CustomHandshakeHandler{}, nil, 1, &BCConfig{}, nil)
+		conn, peer := net.Pipe()
+		clientIO := pnet.NewPacketIO(conn, zap.NewNop(), 0)
+		done := make(chan error, 1)
+		var wg waitgroup.WaitGroup
+		wg.Run(func() {
+			done <- mgr.Connect(context.Background(), clientIO, nil, nil, "", "", "")
+		})
+		if i%2 == 0 {
+			require.Eventually(t, func() bool { return mgr.clientIO.Load() != nil }, time.Second, time.Millisecond)
+		}
+		require.True(t, mgr.ForceClose())
+		select {
+		case err := <-done:
+			require.Error(t, err)
+		case <-time.After(time.Second):
+			_ = peer.Close()
+			t.Fatal("handshake was not interrupted")
+		}
+		wg.Wait()
+		require.Equal(t, SrcProxyQuit, mgr.QuitSource())
+		require.NoError(t, clientIO.Close())
+		require.NoError(t, peer.Close())
+		require.NoError(t, mgr.Close())
+	}
+}
+
+func TestForceCloseBackendPublishedLater(t *testing.T) {
+	mgr := NewBackendConnManager(zap.NewNop(), nil, nil, 1, &BCConfig{}, nil)
+	require.True(t, mgr.ForceClose())
+	io := &countingPacketIO{}
+	mgr.publishBackend(io, nil)
+	require.EqualValues(t, 1, io.gracefulCloseCnt.Load())
+	require.Zero(t, io.closeCnt.Load())
+}
+
+func TestGetBackendIOForceCloseDuringDial(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce, releaseOnce sync.Once
+	releaseDial := func() { releaseOnce.Do(func() { close(release) }) }
+	rt := router.NewStaticRouter([]string{"tidb-a.test:4000"})
+	handler := &CustomHandshakeHandler{
+		getRouter: func(ctx ConnContext, resp *pnet.HandshakeResp) (router.Router, error) {
+			return rt, nil
+		},
+	}
+	mgr := NewBackendConnManager(zap.NewNop(), handler, nil, 1, &BCConfig{
+		ConnectTimeout: time.Second,
+		DialTimeout:    time.Second,
+		DialContext: func(ctx context.Context, backendInst router.BackendInst, addr string) (net.Conn, error) {
+			enteredOnce.Do(func() { close(entered) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			client, peer := net.Pipe()
+			_ = peer.Close()
+			return client, nil
+		},
+	}, nil)
+	defer func() {
+		releaseDial()
+		require.NoError(t, mgr.Close())
+	}()
+
+	type dialResult struct {
+		io  pnet.PacketIO
+		err error
+	}
+	resCh := make(chan dialResult, 1)
+	go func() {
+		io, err := mgr.getBackendIO(context.Background(), mgr, nil)
+		resCh <- dialResult{io: io, err: err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("dial did not start")
+	}
+	require.True(t, mgr.ForceClose())
+	releaseDial()
+	select {
+	case res := <-resCh:
+		require.ErrorIs(t, res.err, ErrClosing)
+		require.Nil(t, res.io)
+	case <-time.After(time.Second):
+		t.Fatal("getBackendIO returned the backend dialed after force close")
+	}
 }
 
 func TestHandlerReturnError(t *testing.T) {
