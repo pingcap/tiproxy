@@ -107,6 +107,11 @@ var testProxyConfig = Config{
 	},
 }
 
+func TestDefaultHighMemoryUsageRejectThreshold(t *testing.T) {
+	cfg := NewConfig()
+	require.Equal(t, 0.8, cfg.Proxy.HighMemoryUsageRejectThreshold)
+}
+
 func TestProxyConfig(t *testing.T) {
 	data1, err := testProxyConfig.ToBytes()
 	require.NoError(t, err)

@@ -8,10 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/util/cgroup"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/pkg/metrics"
@@ -30,7 +33,22 @@ const (
 	maxSavedProfiles = 20
 	// Fail open if the latest sampled usage is too old.
 	snapshotExpireInterval = 3 * refreshInterval
+	// Fraction of the cgroup limit passed to debug.SetMemoryLimit.
+	// GOGC=100 waits until the live heap doubles, so the next GC goal can sit
+	// above the cgroup limit and garbage from existing connections is not
+	// collected before OOM. 80% makes the runtime collect earlier and still
+	// leaves room for memory that Go does not count.
+	goMemoryLimitPercent = 80
 )
+
+// The TiDB hook also detects limits on non-containerized systemd services.
+// It changes process-wide memory readers, so initialize it only once at startup.
+var initMemoryHook = sync.OnceValues(func() (uint64, error) {
+	if err := memory.InitMemoryHook(); err != nil {
+		return 0, err
+	}
+	return cgroup.GetMemoryLimit()
+})
 
 type UsageSnapshot struct {
 	Used       uint64
@@ -74,14 +92,24 @@ func NewMemManager(lg *zap.Logger, cfgGetter config.ConfigGetter) *MemManager {
 }
 
 func (m *MemManager) Start(ctx context.Context) {
+	cgroupLimit, err := initMemoryHook()
+	if err != nil {
+		m.lg.Warn("initialize cgroup memory detection failed", zap.Error(err))
+	}
 	// Call the memory.MemTotal and memory.MemUsed in TiDB repo because they have considered cgroup.
 	limit, err := memory.MemTotal()
 	if err != nil || limit == 0 {
 		m.lg.Warn("get memory limit failed", zap.Uint64("limit", limit), zap.Error(err))
 		return
 	}
+	// InitMemoryHook switches readers, but MemTotal may still cache the host
+	// capacity for a minute. Apply the cgroup limit directly on the first sample.
+	if cgroupLimit > 0 {
+		limit = min(limit, cgroupLimit)
+	}
 	m.memoryLimit = limit
 	metrics.MemoryQuotaGauge.Set(float64(limit))
+	m.setGoMemoryLimit()
 	if _, err = m.refreshUsage(); err != nil {
 		return
 	}
@@ -90,6 +118,15 @@ func (m *MemManager) Start(ctx context.Context) {
 	m.wg.RunWithRecover(func() {
 		m.refreshLoop(childCtx)
 	}, nil, m.lg)
+}
+
+func (m *MemManager) setGoMemoryLimit() {
+	goLimit := int64(m.memoryLimit) * goMemoryLimitPercent / 100
+	if goLimit <= 0 || goLimit >= debug.SetMemoryLimit(-1) {
+		return
+	}
+	debug.SetMemoryLimit(goLimit)
+	m.lg.Info("set go memory limit", zap.Uint64("cgroup_limit", m.memoryLimit), zap.Int64("go_memory_limit", goLimit))
 }
 
 func (m *MemManager) refreshLoop(ctx context.Context) {
@@ -163,6 +200,41 @@ func (m *MemManager) LatestUsage() UsageSnapshot {
 	return snapshot
 }
 
+// MemoryToRelease returns how many bytes to release so estimated usage is no longer
+// above (1+rejectThreshold)/2. Zero means nothing needs to be released.
+// Only the proxy monitor goroutine calls this.
+func (m *MemManager) MemoryToRelease() int64 {
+	if m == nil {
+		return 0
+	}
+	snapshot := m.LatestUsage()
+	if !snapshot.Valid || snapshot.Limit == 0 || time.Since(snapshot.UpdateTime) > m.snapshotExpire {
+		return 0
+	}
+	// 0 disables memory admission. Do not close connections either.
+	rejectThreshold := m.highMemoryRejectThreshold()
+	if rejectThreshold == 0 {
+		return 0
+	}
+	adjusted := m.adjustUsageByConnBuffer(snapshot)
+	keep := float64(snapshot.Limit) * (1 + rejectThreshold) / 2
+	if float64(adjusted.Used) <= keep {
+		return 0
+	}
+	return int64(float64(adjusted.Used) - keep)
+}
+
+func (m *MemManager) highMemoryRejectThreshold() float64 {
+	if m == nil || m.cfgGetter == nil {
+		return 0
+	}
+	cfg := m.cfgGetter.GetConfig()
+	if cfg == nil {
+		return 0
+	}
+	return cfg.Proxy.HighMemoryUsageRejectThreshold
+}
+
 func (m *MemManager) UpdateConnBufferMemory(delta int64) {
 	if m == nil || delta == 0 {
 		return
@@ -194,14 +266,7 @@ func (m *MemManager) adjustUsageByConnBuffer(snapshot UsageSnapshot) UsageSnapsh
 }
 
 func (m *MemManager) ShouldRejectNewConn() (bool, UsageSnapshot, float64) {
-	if m == nil || m.cfgGetter == nil {
-		return false, UsageSnapshot{}, 0
-	}
-	cfg := m.cfgGetter.GetConfig()
-	if cfg == nil {
-		return false, UsageSnapshot{}, 0
-	}
-	threshold := cfg.Proxy.HighMemoryUsageRejectThreshold
+	threshold := m.highMemoryRejectThreshold()
 	if threshold == 0 {
 		return false, UsageSnapshot{}, 0
 	}
