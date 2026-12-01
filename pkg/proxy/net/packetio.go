@@ -556,7 +556,9 @@ func (p *packetIO) LastKeepAlive() config.KeepAlive {
 }
 
 func (p *packetIO) GracefulClose() error {
-	if err := p.readWriter.SetDeadline(time.Now()); err != nil && !errors.Is(err, net.ErrClosed) {
+	// TLS/protocol handshakes may replace readWriter concurrently. Deadlines on
+	// the immutable raw connection interrupt every wrapper without touching buffers.
+	if err := p.rawConn.SetDeadline(time.Now()); err != nil && !errors.Is(err, net.ErrClosed) {
 		return err
 	}
 	return nil
