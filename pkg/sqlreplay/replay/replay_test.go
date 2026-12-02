@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/logger"
 	"github.com/pingcap/tiproxy/pkg/manager/id"
 	"github.com/pingcap/tiproxy/pkg/proxy/backend"
@@ -18,16 +19,26 @@ import (
 	"go.uber.org/zap"
 )
 
+type replayConfigGetter struct {
+	cfg *config.Config
+}
+
+func (g *replayConfigGetter) GetConfig() *config.Config {
+	return g.cfg
+}
+
 func TestManageConns(t *testing.T) {
 	replay := NewReplay(zap.NewNop(), id.NewIDManager())
 	defer replay.Close()
 
 	loader := newMockChLoader()
+	getter := &replayConfigGetter{cfg: config.NewConfig()}
 	connCount := 0
 	cfg := ReplayConfig{
-		Input:    t.TempDir(),
-		Username: "u1",
-		reader:   loader,
+		ConfigGetter: getter,
+		Input:        t.TempDir(),
+		Username:     "u1",
+		reader:       loader,
 		connCreator: func(connID uint64) conn.Conn {
 			connCount++
 			return &mockConn{
@@ -39,6 +50,7 @@ func TestManageConns(t *testing.T) {
 		report: newMockReport(replay.exceptionCh),
 	}
 	require.NoError(t, replay.Start(cfg, nil, nil, &backend.BCConfig{}))
+	require.Same(t, getter, replay.report.(*mockReport).cfg.ConfigGetter)
 
 	command := newMockCommand(1)
 	loader.writeCommand(command)

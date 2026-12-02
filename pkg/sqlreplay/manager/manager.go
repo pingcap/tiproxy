@@ -43,17 +43,17 @@ type jobManager struct {
 	replay      replay.Replay
 	hsHandler   backend.HandshakeHandler
 	certManager CertManager
-	cfg         *config.Config
+	cfgGetter   config.ConfigGetter
 	lg          *zap.Logger
 }
 
-func NewJobManager(lg *zap.Logger, cfg *config.Config, certMgr CertManager, idMgr *id.IDManager, hsHandler backend.HandshakeHandler) *jobManager {
+func NewJobManager(lg *zap.Logger, cfgGetter config.ConfigGetter, certMgr CertManager, idMgr *id.IDManager, hsHandler backend.HandshakeHandler) *jobManager {
 	return &jobManager{
 		lg:          lg,
 		capture:     capture.NewCapture(lg.Named("capture")),
 		replay:      replay.NewReplay(lg.Named("replay"), idMgr),
 		hsHandler:   hsHandler,
-		cfg:         cfg,
+		cfgGetter:   cfgGetter,
 		certManager: certMgr,
 	}
 }
@@ -112,13 +112,15 @@ func (jm *jobManager) StartReplay(cfg replay.ReplayConfig) error {
 	if running != nil {
 		return errors.Errorf("a job is running: %s", running.String())
 	}
+	cfg.ConfigGetter = jm.cfgGetter
+	current := jm.cfgGetter.GetConfig()
 	// TODO: support update configs online
 	err := jm.replay.Start(cfg, jm.certManager.SQLTLS(), jm.hsHandler, &backend.BCConfig{
-		ProxyProtocol:      jm.cfg.Proxy.ProxyProtocol != "",
-		RequireBackendTLS:  jm.cfg.Security.RequireBackendTLS,
-		HealthyKeepAlive:   jm.cfg.Proxy.BackendHealthyKeepalive,
-		UnhealthyKeepAlive: jm.cfg.Proxy.BackendUnhealthyKeepalive,
-		ConnBufferSize:     jm.cfg.Proxy.ConnBufferSize,
+		ProxyProtocol:      current.Proxy.ProxyProtocol != "",
+		RequireBackendTLS:  current.Security.RequireBackendTLS,
+		HealthyKeepAlive:   current.Proxy.BackendHealthyKeepalive,
+		UnhealthyKeepAlive: current.Proxy.BackendUnhealthyKeepalive,
+		ConnBufferSize:     current.Proxy.ConnBufferSize,
 	})
 	if err != nil {
 		jm.lg.Warn("start replay failed", zap.Error(err))

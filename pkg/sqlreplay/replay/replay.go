@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/pkg/manager/id"
 	"github.com/pingcap/tiproxy/pkg/metrics"
@@ -54,6 +55,8 @@ type ReplayConfig struct {
 	Username string
 	Password string
 	Speed    float64
+	// ConfigGetter reads the current config while report rows are written.
+	ConfigGetter config.ConfigGetter `json:"-"`
 	// the following fields are for testing
 	reader            cmd.LineReader
 	report            report.Report
@@ -159,7 +162,8 @@ func (r *replay) Start(cfg ReplayConfig, backendTLSConfig *tls.Config, hsHandler
 	childCtx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	if err := r.report.Start(childCtx, report.ReportConfig{
-		TlsConfig: r.backendTLSConfig,
+		TlsConfig:    r.backendTLSConfig,
+		ConfigGetter: r.cfg.ConfigGetter,
 	}); err != nil {
 		return err
 	}

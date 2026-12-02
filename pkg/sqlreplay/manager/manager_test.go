@@ -16,8 +16,27 @@ import (
 	"go.uber.org/zap"
 )
 
+func TestStartReplayAppliesRedactInfoLog(t *testing.T) {
+	cfg := config.NewConfig()
+	cfg.Security.RedactInfoLog = config.RedactInfoLogMarker
+	mgr := NewJobManager(zap.NewNop(), fixedConfig(cfg), &mockCertMgr{}, nil, nil)
+	defer mgr.Close()
+	rep := &mockReplay{}
+	mgr.capture = &mockCapture{}
+	mgr.replay = rep
+
+	require.NoError(t, mgr.StartReplay(replay.ReplayConfig{}))
+	require.Equal(t, config.RedactInfoLogMarker, rep.cfg.ConfigGetter.GetConfig().Security.RedactInfoLog)
+	cfg.Security.RedactInfoLog = config.RedactInfoLogOff
+	require.Equal(t, config.RedactInfoLogOff, rep.cfg.ConfigGetter.GetConfig().Security.RedactInfoLog)
+
+	require.Contains(t, mgr.Stop(), "stopped")
+	require.NoError(t, mgr.StartReplay(replay.ReplayConfig{}))
+	require.Equal(t, config.RedactInfoLogOff, rep.cfg.ConfigGetter.GetConfig().Security.RedactInfoLog)
+}
+
 func TestStartAndStop(t *testing.T) {
-	mgr := NewJobManager(zap.NewNop(), &config.Config{}, &mockCertMgr{}, id.NewIDManager(), nil)
+	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil)
 	defer mgr.Close()
 	cpt, rep := &mockCapture{}, &mockReplay{}
 	mgr.capture, mgr.replay = cpt, rep
@@ -61,7 +80,7 @@ func TestMarshalJobHistory(t *testing.T) {
 	require.NoError(t, err)
 	endTime, err := time.Parse("2006-01-02 15:04:05", "2020-01-01 02:01:01")
 	require.NoError(t, err)
-	mgr := NewJobManager(zap.NewNop(), &config.Config{}, &mockCertMgr{}, id.NewIDManager(), nil)
+	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil)
 	mgr.jobHistory = []Job{
 		&captureJob{
 			job: job{
@@ -135,7 +154,7 @@ func TestMarshalJobHistory(t *testing.T) {
 }
 
 func TestHistoryLen(t *testing.T) {
-	mgr := NewJobManager(zap.NewNop(), &config.Config{}, &mockCertMgr{}, nil, nil)
+	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, nil, nil)
 	defer mgr.Close()
 	cpt, rep := &mockCapture{}, &mockReplay{}
 	mgr.capture, mgr.replay = cpt, rep

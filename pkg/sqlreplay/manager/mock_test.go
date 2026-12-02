@@ -7,10 +7,23 @@ import (
 	"crypto/tls"
 	"time"
 
+	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/pkg/proxy/backend"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/capture"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/replay"
 )
+
+type fixedConfigGetter struct {
+	cfg *config.Config
+}
+
+func (g *fixedConfigGetter) GetConfig() *config.Config {
+	return g.cfg
+}
+
+func fixedConfig(cfg *config.Config) config.ConfigGetter {
+	return &fixedConfigGetter{cfg: cfg}
+}
 
 var _ CertManager = (*mockCertMgr)(nil)
 
@@ -54,6 +67,7 @@ func (m *mockCapture) Start(capture.CaptureConfig) error {
 var _ replay.Replay = (*mockReplay)(nil)
 
 type mockReplay struct {
+	cfg      replay.ReplayConfig
 	progress float64
 	err      error
 }
@@ -66,6 +80,7 @@ func (m *mockReplay) Progress() (float64, time.Time, bool, error) {
 }
 
 func (m *mockReplay) Start(cfg replay.ReplayConfig, backendTLSConfig *tls.Config, hsHandler backend.HandshakeHandler, bcConfig *backend.BCConfig) error {
+	m.cfg = cfg
 	m.progress = 0
 	m.err = nil
 	return nil

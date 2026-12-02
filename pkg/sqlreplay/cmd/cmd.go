@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
+	"github.com/pingcap/tiproxy/pkg/util/redact"
 	"github.com/siddontang/go/hack"
 )
 
@@ -127,38 +129,38 @@ func (c *Command) Decode(reader LineReader) error {
 			return err
 		}
 		if !strings.HasPrefix(hack.String(line), commonKeyPrefix) {
-			return errors.Errorf("%s, line %d: line doesn't start with '%s': %s", filename, lineIdx, commonKeyPrefix, line)
+			return errors.Errorf("%s, line %d: line doesn't start with '%s'", filename, lineIdx, commonKeyPrefix)
 		}
 		idx := strings.Index(hack.String(line), commonKeySuffix)
 		if idx < 0 {
-			return errors.Errorf("%s, line %d: '%s' is not found in line: %s", filename, lineIdx, commonKeySuffix, line)
+			return errors.Errorf("%s, line %d: '%s' is not found in line", filename, lineIdx, commonKeySuffix)
 		}
 		idx += len(commonKeySuffix)
 		key := hack.String(line[:idx])
 		value := hack.String(line[idx:])
 		if len(value) == 0 {
-			return errors.Errorf("%s, line %d: value is empty in line: %s", filename, lineIdx, line)
+			return errors.Errorf("%s, line %d: value is empty", filename, lineIdx)
 		}
 		switch key {
 		case keyStartTs:
 			if !c.StartTs.IsZero() {
-				return errors.Errorf("%s, line %d: redundant Time: %s, Time was %v", filename, lineIdx, line, c.StartTs)
+				return errors.Errorf("%s, line %d: redundant Time, Time was %v", filename, lineIdx, c.StartTs)
 			}
 			c.StartTs, err = time.Parse(time.RFC3339Nano, value)
 			if err != nil {
-				return errors.Errorf("%s, line %d: parsing Time failed: %s", filename, lineIdx, line)
+				return errors.Errorf("%s, line %d: parsing Time failed", filename, lineIdx)
 			}
 		case keyConnID:
 			if c.ConnID > 0 {
-				return errors.Errorf("%s, line %d: redundant Conn_ID: %s, Conn_ID was %d", filename, lineIdx, line, c.ConnID)
+				return errors.Errorf("%s, line %d: redundant Conn_ID, Conn_ID was %d", filename, lineIdx, c.ConnID)
 			}
 			c.ConnID, err = strconv.ParseUint(value, 10, 64)
 			if err != nil {
-				return errors.Errorf("%s, line %d: parsing Conn_ID failed: %s", filename, lineIdx, line)
+				return errors.Errorf("%s, line %d: parsing Conn_ID failed", filename, lineIdx)
 			}
 		case keyType:
 			if c.Type != pnet.ComQuery {
-				return errors.Errorf("%s, line %d: redundant Cmd_type: %s, Cmd_type was %v", filename, lineIdx, line, c.Type)
+				return errors.Errorf("%s, line %d: redundant Cmd_type, Cmd_type was %v", filename, lineIdx, c.Type)
 			}
 			c.Type = pnet.CommandFromString(value)
 		case keySuccess:
@@ -166,7 +168,7 @@ func (c *Command) Decode(reader LineReader) error {
 		case keyPayloadLen:
 			var payloadLen int
 			if payloadLen, err = strconv.Atoi(value); err != nil {
-				return errors.Errorf("parsing Payload_len failed: %s", line)
+				return errors.Errorf("%s, line %d: parsing Payload_len failed", filename, lineIdx)
 			}
 			c.Payload = make([]byte, payloadLen+1)
 			c.Payload[0] = c.Type.Byte()
@@ -184,7 +186,7 @@ func (c *Command) Decode(reader LineReader) error {
 				return err
 			}
 			if data[0] != '\n' {
-				return errors.Errorf("%s, line %d: expected new line, but got: %s", filename, lineIdx, line)
+				return errors.Errorf("%s, line %d: expected new line", filename, lineIdx)
 			}
 			if err = c.Validate(filename, lineIdx); err != nil {
 				return err
@@ -231,4 +233,24 @@ func writeString(key, value string, writer *bytes.Buffer) error {
 		return errors.WithStack(err)
 	}
 	return nil
+}
+
+// RedactedQueryText returns the statement text stored in traffic replay report tables.
+func (c *Command) RedactedQueryText(mode config.RedactInfoLogType) string {
+	if c == nil {
+		return ""
+	}
+	switch c.Type {
+	case pnet.ComQuery, pnet.ComStmtPrepare:
+		if len(c.Payload) == 0 {
+			return ""
+		}
+		return redact.NormalizeSQL(string(c.Payload[1:]), mode)
+	case pnet.ComStmtExecute:
+		return fmt.Sprintf("%s params=%s", redact.NormalizeSQL(c.PreparedStmt, mode), redact.ParamsText(c.Params, mode))
+	case pnet.ComStmtClose, pnet.ComStmtSendLongData, pnet.ComStmtReset, pnet.ComStmtFetch:
+		return redact.NormalizeSQL(c.PreparedStmt, mode)
+	default:
+		return ""
+	}
 }

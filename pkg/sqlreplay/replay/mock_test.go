@@ -164,6 +164,7 @@ func newMockCommand(connID uint64) *cmd.Command {
 var _ report.Report = (*mockReport)(nil)
 
 type mockReport struct {
+	cfg         report.ReportConfig
 	exceptionCh chan conn.Exception
 }
 
@@ -174,6 +175,7 @@ func newMockReport(exceptionCh chan conn.Exception) *mockReport {
 }
 
 func (mr *mockReport) Start(ctx context.Context, cfg report.ReportConfig) error {
+	mr.cfg = cfg
 	return nil
 }
 
