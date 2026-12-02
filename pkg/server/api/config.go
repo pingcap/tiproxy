@@ -41,7 +41,21 @@ func (h *Server) ConfigGet(c *gin.Context) {
 	if strings.EqualFold(c.Query("format"), "json") || c.GetHeader("Accept") == "application/json" {
 		c.JSON(http.StatusOK, h.mgr.CfgMgr.GetConfig())
 	} else {
+<<<<<<< HEAD
 		c.TOML(http.StatusOK, h.mgr.CfgMgr.GetConfig())
+=======
+		// Keep custom config types in their public TOML form instead of their integer backing values.
+		data, err := cfg.ToBytes()
+		if err != nil {
+			c.Errors = append(c.Errors, &gin.Error{
+				Type: gin.ErrorTypePrivate,
+				Err:  errors.Errorf("fail to marshal config: %+v", err),
+			})
+			c.JSON(http.StatusInternalServerError, "fail to marshal config")
+			return
+		}
+		c.Data(http.StatusOK, "application/toml; charset=utf-8", data)
+>>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 	}
 }
 

@@ -189,7 +189,21 @@ func NewServer(ctx context.Context, sctx *sctx.Context) (srv *Server, err error)
 
 	// setup capture and replay job manager
 	{
+<<<<<<< HEAD
 		srv.replay = mgrrp.NewJobManager(lg.Named("replay"), srv.configManager.GetConfig(), srv.certManager, idMgr, hsHandler)
+=======
+		srv.replay = mgrrp.NewJobManager(lg.Named("replay"), srv.configManager, srv.certManager, idMgr, hsHandler, false)
+	}
+
+	{
+		srv.meter, err = meter.NewMeter(cfg, lg.Named("meter"))
+		if err != nil {
+			return
+		}
+		if srv.meter != nil {
+			srv.meter.Start(ctx)
+		}
+>>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 	}
 
 	// setup proxy server

@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
+	"github.com/pingcap/tiproxy/pkg/util/redact"
 	"github.com/siddontang/go/hack"
 )
 
@@ -34,6 +36,37 @@ type LineReader interface {
 	Close()
 }
 
+<<<<<<< HEAD
+=======
+func NewCmdEncoder(_ TrafficFormat) CmdEncoder {
+	// Only support writing native format
+	return NewNativeEncoder()
+}
+
+type CmdEncoder interface {
+	Encode(c *Command, writer *bytes.Buffer) error
+}
+
+func NewCmdDecoder(format TrafficFormat, dedup *DeDup, lg *zap.Logger) CmdDecoder {
+	switch format {
+	case FormatAuditLogPlugin:
+		return NewAuditLogPluginDecoder(dedup, lg)
+	case FormatAuditLogExtension:
+		return NewAuditLogExtensionDecoder(lg)
+	default:
+		return NewNativeDecoder()
+	}
+}
+
+type CmdDecoder interface {
+	// Decode errors can be exposed in replay logs and task status. Implementations must not include
+	// raw source lines, SQL text, or parameter values in the returned error.
+	Decode(reader LineReader) (c *Command, err error)
+
+	SetCommandStartTime(t time.Time)
+}
+
+>>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 type Command struct {
 	PreparedStmt string
 	Params       []any
@@ -219,6 +252,7 @@ func (c *Command) QueryText() string {
 	return ""
 }
 
+<<<<<<< HEAD
 func writeString(key, value string, writer *bytes.Buffer) error {
 	var err error
 	if _, err = writer.WriteString(key); err != nil {
@@ -231,4 +265,24 @@ func writeString(key, value string, writer *bytes.Buffer) error {
 		return errors.WithStack(err)
 	}
 	return nil
+=======
+// RedactedQueryText returns the statement text stored in traffic replay report tables.
+func (c *Command) RedactedQueryText(mode config.RedactInfoLogType) string {
+	if c == nil {
+		return ""
+	}
+	switch c.Type {
+	case pnet.ComQuery, pnet.ComStmtPrepare:
+		if len(c.Payload) == 0 {
+			return ""
+		}
+		return redact.NormalizeSQL(string(c.Payload[1:]), mode)
+	case pnet.ComStmtExecute:
+		return fmt.Sprintf("%s params=%s", redact.NormalizeSQL(c.PreparedStmt, mode), redact.ParamsText(c.Params, mode))
+	case pnet.ComStmtClose, pnet.ComStmtSendLongData, pnet.ComStmtReset, pnet.ComStmtFetch:
+		return redact.NormalizeSQL(c.PreparedStmt, mode)
+	default:
+		return ""
+	}
+>>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 }

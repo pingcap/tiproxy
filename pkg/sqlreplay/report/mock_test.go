@@ -7,6 +7,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/conn"
 )
 
@@ -35,7 +36,11 @@ func (db *mockReportDB) clear() {
 	db.exceptions = exceptions
 }
 
+<<<<<<< HEAD
 func (db *mockReportDB) InsertExceptions(tp conn.ExceptionType, m map[string]*expCollection) error {
+=======
+func (db *mockReportDB) InsertExceptions(startTime time.Time, tp conn.ExceptionType, m map[string]*expCollection, _ config.RedactInfoLogType) error {
+>>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 	db.Lock()
 	defer db.Unlock()
 	exps := db.exceptions[tp]
