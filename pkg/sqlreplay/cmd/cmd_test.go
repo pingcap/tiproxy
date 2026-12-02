@@ -125,6 +125,22 @@ select 1
 	}
 }
 
+func TestDecodeErrorsDoNotExposeSensitiveInput(t *testing.T) {
+	const secret = "native-sensitive-value"
+	for _, input := range []string{
+		secret + "\n",
+		"# " + secret + "\n",
+		"# Time: " + secret + "\n",
+		"# Conn_ID: " + secret + "\n",
+		"# Payload_len: " + secret + "\n",
+	} {
+		command := &Command{}
+		err := command.Decode(&mockReader{data: []byte(input)})
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), secret)
+	}
+}
+
 func TestDigest(t *testing.T) {
 	cmd1 := NewCommand(append([]byte{pnet.ComQuery.Byte()}, []byte("select 1")...), time.Now(), 100)
 	require.NotEmpty(t, cmd1.Digest())

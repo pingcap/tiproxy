@@ -116,11 +116,7 @@ func TestInsertExceptions(t *testing.T) {
 		err := db.Init(context.Background())
 		require.NoErrorf(t, err, "case %d", i)
 		cn.clear()
-<<<<<<< HEAD
-		err = db.InsertExceptions(test.tp, test.colls)
-=======
-		err = db.InsertExceptions(now, test.tp, test.colls, config.RedactInfoLogOff)
->>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
+		err = db.InsertExceptions(test.tp, test.colls, config.RedactInfoLogOff)
 		require.NoErrorf(t, err, "case %d", i)
 		require.Equal(t, test.stmtID, cn.stmtID, "case %d", i)
 		if len(test.args) > 1 {
@@ -132,6 +128,14 @@ func TestInsertExceptions(t *testing.T) {
 	}
 }
 
+type reportConfigGetter struct {
+	cfg *config.Config
+}
+
+func (g *reportConfigGetter) GetConfig() *config.Config {
+	return g.cfg
+}
+
 func TestInsertExceptionsRedactsSamples(t *testing.T) {
 	now := time.Now()
 	const (
@@ -139,14 +143,12 @@ func TestInsertExceptionsRedactsSamples(t *testing.T) {
 		err = "ERROR 1526 (HY000): Table has no partition for value customer-secret"
 	)
 	query := cmd.NewCommand(append([]byte{pnet.ComQuery.Byte()}, []byte(sql)...), now, 1)
-	query.FileName = "my/file"
-	query.Line = 100
-	query.UpstreamConnID = 1
 	fail := conn.NewFailException(errors.New(err), query)
 	other := conn.NewOtherException(errors.New("Table 'test.users' doesn't exist"), 1)
 
 	tests := []struct {
 		redact   config.RedactInfoLogType
+		getter   bool
 		stmt     string
 		failErr  string
 		otherKey string
@@ -154,6 +156,7 @@ func TestInsertExceptionsRedactsSamples(t *testing.T) {
 	}{
 		{
 			redact:   config.RedactInfoLogOff,
+			getter:   true,
 			stmt:     sql,
 			failErr:  err,
 			otherKey: "Table 'test.users' doesn't exist",
@@ -168,6 +171,7 @@ func TestInsertExceptionsRedactsSamples(t *testing.T) {
 		},
 		{
 			redact:   config.RedactInfoLogMarker,
+			getter:   true,
 			stmt:     "select * from `t` where `name` = ‹alice› and `id` = ‹10›",
 			failErr:  "ERROR 1526 (HY000): ‹Table has no partition for value customer-secret›",
 			otherKey: "‹Table 'test.users' doesn't exist›",
@@ -176,23 +180,27 @@ func TestInsertExceptionsRedactsSamples(t *testing.T) {
 	}
 
 	lg, _ := logger.CreateLoggerForTest(t)
+	cn := &mockBackendConn{}
+	r := NewReport(lg, nil, func() conn.BackendConn { return cn })
+	require.NoError(t, r.db.Init(context.Background()))
+	defer r.Close()
+	getter := &reportConfigGetter{cfg: config.NewConfig()}
 	for i, test := range tests {
-		cn := &mockBackendConn{}
-		db := NewReportDB(lg, func() conn.BackendConn { return cn })
-		require.NoError(t, db.Init(context.Background()))
+		getter.cfg.Security.RedactInfoLog = test.redact
+		if test.getter {
+			r.cfg.ConfigGetter = getter
+		} else {
+			r.cfg.ConfigGetter = nil
+		}
 		cn.clear()
-
-		require.NoError(t, db.InsertExceptions(now, conn.Fail, map[string]*expCollection{
-			fail.Key(): {count: 1, sample: fail},
-		}, test.redact))
-		require.Equal(t, [][]any{{now.String(), "Query", query.Digest(), test.stmt, test.failErr,
-			uint64(1), "my/file", 100, now.String(), fail.Time().String(), uint64(1), uint64(1)}}, cn.args, "case %d", i)
+		r.exceptions[conn.Fail][fail.Key()] = &expCollection{count: 1, sample: fail}
+		r.flush()
+		require.Equal(t, [][]any{{"Query", query.Digest(), test.stmt, test.failErr,
+			uint64(1), now.String(), fail.Time().String(), uint64(1), uint64(1)}}, cn.args, "case %d", i)
 
 		cn.clear()
-		require.NoError(t, db.InsertExceptions(now, conn.Other, map[string]*expCollection{
-			other.Key(): {count: 2, sample: other},
-		}, test.redact))
-		require.Equal(t, [][]any{{now.String(), test.otherKey, test.otherErr, other.Time().String(), uint64(2), uint64(2)}}, cn.args, "case %d", i)
-		db.Close()
+		r.exceptions[conn.Other][other.Key()] = &expCollection{count: 2, sample: other}
+		r.flush()
+		require.Equal(t, [][]any{{test.otherKey, test.otherErr, other.Time().String(), uint64(2), uint64(2)}}, cn.args, "case %d", i)
 	}
 }

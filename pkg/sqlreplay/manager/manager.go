@@ -38,47 +38,23 @@ type JobManager interface {
 var _ JobManager = (*jobManager)(nil)
 
 type jobManager struct {
-<<<<<<< HEAD
 	jobHistory  []Job
 	capture     capture.Capture
 	replay      replay.Replay
 	hsHandler   backend.HandshakeHandler
 	certManager CertManager
-	cfg         *config.Config
+	cfgGetter   config.ConfigGetter
 	lg          *zap.Logger
 }
 
-func NewJobManager(lg *zap.Logger, cfg *config.Config, certMgr CertManager, idMgr *id.IDManager, hsHandler backend.HandshakeHandler) *jobManager {
+func NewJobManager(lg *zap.Logger, cfgGetter config.ConfigGetter, certMgr CertManager, idMgr *id.IDManager, hsHandler backend.HandshakeHandler) *jobManager {
 	return &jobManager{
 		lg:          lg,
 		capture:     capture.NewCapture(lg.Named("capture")),
 		replay:      replay.NewReplay(lg.Named("replay"), idMgr),
 		hsHandler:   hsHandler,
-		cfg:         cfg,
+		cfgGetter:   cfgGetter,
 		certManager: certMgr,
-=======
-	mu sync.Mutex
-
-	jobHistory         []Job
-	capture            capture.Capture
-	replay             replay.Replay
-	hsHandler          backend.HandshakeHandler
-	certManager        CertManager
-	cfgGetter          config.ConfigGetter
-	lg                 *zap.Logger
-	isStandalonePlayer bool
-}
-
-func NewJobManager(lg *zap.Logger, cfgGetter config.ConfigGetter, certMgr CertManager, idMgr *id.IDManager, hsHandler backend.HandshakeHandler, isStandalonePlayer bool) *jobManager {
-	return &jobManager{
-		lg:                 lg,
-		capture:            capture.NewCapture(lg.Named("capture")),
-		replay:             replay.NewReplay(lg.Named("replay"), idMgr),
-		hsHandler:          hsHandler,
-		cfgGetter:          cfgGetter,
-		certManager:        certMgr,
-		isStandalonePlayer: isStandalonePlayer,
->>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 	}
 }
 
@@ -136,32 +112,7 @@ func (jm *jobManager) StartReplay(cfg replay.ReplayConfig) error {
 	if running != nil {
 		return errors.Errorf("a job is running: %s", running.String())
 	}
-<<<<<<< HEAD
-	// TODO: support update configs online
-	err := jm.replay.Start(cfg, jm.certManager.SQLTLS(), jm.hsHandler, &backend.BCConfig{
-		ProxyProtocol:      jm.cfg.Proxy.ProxyProtocol != "",
-		RequireBackendTLS:  jm.cfg.Security.RequireBackendTLS,
-		HealthyKeepAlive:   jm.cfg.Proxy.BackendHealthyKeepalive,
-		UnhealthyKeepAlive: jm.cfg.Proxy.BackendUnhealthyKeepalive,
-		ConnBufferSize:     jm.cfg.Proxy.ConnBufferSize,
-=======
-
-	if len(cfg.Addr) > 0 {
-		if !jm.isStandalonePlayer {
-			return errors.Errorf("Addr is not allowed in replay config in a TiProxy node")
-		}
-		// override the hsHandler
-		jm.hsHandler = backend.NewStaticHandshakeHandler(cfg.Addr)
-	}
-
 	cfg.ConfigGetter = jm.cfgGetter
-	newJob := &replayJob{
-		job: job{
-			// cfg.StartTime may act as the job ID in a TiProxy cluster.
-			startTime: cfg.StartTime,
-		},
-		cfg: cfg,
-	}
 	current := jm.cfgGetter.GetConfig()
 	// TODO: support update configs online
 	err := jm.replay.Start(cfg, jm.certManager.SQLTLS(), jm.hsHandler, &backend.BCConfig{
@@ -170,9 +121,6 @@ func (jm *jobManager) StartReplay(cfg replay.ReplayConfig) error {
 		HealthyKeepAlive:   current.Proxy.BackendHealthyKeepalive,
 		UnhealthyKeepAlive: current.Proxy.BackendUnhealthyKeepalive,
 		ConnBufferSize:     current.Proxy.ConnBufferSize,
-		DialTimeout:        dialTimeout,
-		ConnectTimeout:     connectTimeout,
->>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 	})
 	if err != nil {
 		jm.lg.Warn("start replay failed", zap.Error(err))

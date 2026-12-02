@@ -135,11 +135,7 @@ func (r *report) readExceptions(ctx context.Context) {
 // exceptions are flushed even when the context is canceled, so do not pass the canceled context in.
 func (r *report) flush() {
 	for tp, m := range r.exceptions {
-<<<<<<< HEAD
-		if err := r.db.InsertExceptions(tp, m); err != nil {
-=======
-		if err := r.db.InsertExceptions(r.cfg.StartTime, tp, m, r.cfg.redactInfoLog()); err != nil {
->>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
+		if err := r.db.InsertExceptions(tp, m, r.cfg.redactInfoLog()); err != nil {
 			r.lg.Error("insert exceptions failed", zap.Stringer("type", tp), zap.Int("exceptions", len(m)), zap.Error(err))
 		}
 		for k := range m {

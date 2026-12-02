@@ -11,22 +11,10 @@ import (
 	"sync/atomic"
 
 	glist "github.com/bahlo/generic-list-go"
-<<<<<<< HEAD
-=======
-	"github.com/pingcap/tiproxy/lib/config"
-	"github.com/pingcap/tiproxy/lib/util/errors"
->>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 	"github.com/pingcap/tiproxy/pkg/manager/id"
 	"github.com/pingcap/tiproxy/pkg/proxy/backend"
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/cmd"
-<<<<<<< HEAD
-=======
-	"github.com/pingcap/tiproxy/pkg/sqlreplay/sessionstates"
-	"github.com/pingcap/tiproxy/pkg/util/lex"
-	"github.com/pingcap/tiproxy/pkg/util/redact"
-	"github.com/siddontang/go/hack"
->>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 	"go.uber.org/zap"
 )
 
@@ -140,14 +128,7 @@ func (c *conn) updateCmdForExecuteStmt(command *cmd.Command) bool {
 		}
 		_, args, _, err := pnet.ParseExecuteStmtRequest(command.Payload, paramNum, paramTypes)
 		if err != nil {
-<<<<<<< HEAD
 			c.lg.Error("parsing ComExecuteStmt request failed", zap.Uint32("stmt_id", stmtID), zap.Error(err))
-=======
-			// Failing to parse the request is not critical, so don't return false.
-			c.lg.Error("parsing ComExecuteStmt request failed", zap.Uint32("replay_stmt_id", replayPsID),
-				zap.String("sql", redact.NormalizeSQL(ps.text, config.RedactInfoLogOn)),
-				zap.Int("param_num", ps.paramNum), zap.ByteString("param_types", ps.paramTypes), zap.Error(err))
->>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 		}
 		command.PreparedStmt = text
 		command.Params = args

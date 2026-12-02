@@ -13,11 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-<<<<<<< HEAD
-=======
-	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tiproxy/lib/config"
->>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/pkg/manager/id"
 	"github.com/pingcap/tiproxy/pkg/metrics"
@@ -26,7 +22,6 @@ import (
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/conn"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/report"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/store"
-	"github.com/pingcap/tiproxy/pkg/util/redact"
 	"github.com/pingcap/tiproxy/pkg/util/waitgroup"
 	"go.uber.org/zap"
 )
@@ -60,6 +55,8 @@ type ReplayConfig struct {
 	Username string
 	Password string
 	Speed    float64
+	// ConfigGetter reads the current config while report rows are written.
+	ConfigGetter config.ConfigGetter `json:"-"`
 	// the following fields are for testing
 	reader            cmd.LineReader
 	report            report.Report
@@ -165,13 +162,8 @@ func (r *replay) Start(cfg ReplayConfig, backendTLSConfig *tls.Config, hsHandler
 	childCtx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	if err := r.report.Start(childCtx, report.ReportConfig{
-<<<<<<< HEAD
-		TlsConfig: r.backendTLSConfig,
-=======
-		StartTime:    r.startTime,
 		TlsConfig:    r.backendTLSConfig,
 		ConfigGetter: r.cfg.ConfigGetter,
->>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 	}); err != nil {
 		return err
 	}
@@ -322,134 +314,6 @@ func (r *replay) readMeta() *store.Meta {
 	return m
 }
 
-<<<<<<< HEAD
-=======
-func (r *replay) reportLoop(ctx context.Context) {
-	ticker := time.NewTicker(r.cfg.reportLogInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			var m runtime.MemStats
-			runtime.ReadMemStats(&m)
-			fields := append(r.commonFields(), []zap.Field{
-				zap.Int64("pending_cmds", r.replayStats.PendingCmds.Load()), // if too many, replay is slower than decode
-				zap.Int("pending_exec_info", len(r.execInfoCh)),             // if too many, recording sql is slow
-				zap.String("sys_memory", fmt.Sprintf("%.2fMB", float64(m.Sys)/1024/1024)),
-			}...)
-			r.lg.Info("replay progress", fields...)
-		}
-	}
-}
-
-// replayCheckpoint is a struct to serialize and save the current state of replay
-// on disk, so that the following execution can resume from the saved state.
-type replayCheckpoint struct {
-	CurCmdTs    int64 `json:"cur_cmd_ts"`
-	CurCmdEndTs int64 `json:"cur_cmd_end_ts"`
-}
-
-func (r *replay) saveCheckpointLoop(ctx context.Context) {
-	ticker := time.NewTicker(checkpointSaveInterval)
-	defer ticker.Stop()
-
-	file, err := os.OpenFile(r.cfg.CheckPointFilePath, os.O_WRONLY|os.O_CREATE, 0644)
-	if err != nil {
-		r.lg.Error("open checkpoint file failed", zap.Error(err))
-		return
-	}
-	defer file.Close()
-
-	for ctx.Err() == nil {
-		select {
-		case <-ctx.Done():
-			break
-		case <-ticker.C:
-			err = r.saveCheckpointToFile(file)
-			if err != nil {
-				r.lg.Error("save current checkpoint failed", zap.Error(err))
-				// Add an interval here to avoid printing too many logs when error occurs.
-				time.Sleep(stateSaveRetryInterval)
-			}
-		}
-	}
-	if err = r.saveCheckpointToFile(file); err != nil {
-		r.lg.Error("save current state failed on close", zap.Error(err))
-	}
-}
-
-func (r *replay) saveCheckpointToFile(file *os.File) error {
-	state := r.fetchCurrentCheckpoint()
-	err := file.Truncate(0)
-	if err != nil {
-		return errors.Wrapf(err, "truncate checkpoint file")
-	}
-
-	_, err = file.Seek(0, io.SeekStart)
-	if err != nil {
-		return errors.Wrapf(err, "seek checkpoint file")
-	}
-
-	err = json.NewEncoder(file).Encode(state)
-	if err != nil {
-		return errors.Wrapf(err, "save current checkpoint")
-	}
-	return nil
-}
-
-func (r *replay) fetchCurrentCheckpoint() replayCheckpoint {
-	return replayCheckpoint{
-		CurCmdTs:    r.replayStats.CurCmdTs.Load(),
-		CurCmdEndTs: r.replayStats.CurCmdEndTs.Load(),
-	}
-}
-
-func (r *replay) recordExecInfoLoop() {
-	var lg *zap.Logger
-	if len(r.cfg.OutputPath) > 0 {
-		var err error
-		lg, _, _, err = logger.BuildLogger(&config.Log{
-			Encoder: "json",
-			Simple:  true,
-			LogOnline: config.LogOnline{
-				LogFile: config.LogFile{
-					Filename: r.cfg.OutputPath,
-					MaxSize:  100,
-				},
-			},
-		})
-		if err != nil {
-			r.lg.Error("build logger failed", zap.Error(err))
-		}
-	}
-
-	// Iterate until the channel is closed, even if the context has been canceled.
-	for info := range r.execInfoCh {
-		if lg == nil {
-			continue
-		}
-		var sql string
-		redactMode := r.cfg.redactInfoLog()
-		switch info.Command.Type {
-		case pnet.ComStmtExecute:
-			sql = redact.NormalizeSQL(info.Command.PreparedStmt, redactMode)
-		case pnet.ComQuery:
-			sql = redact.NormalizeSQL(hack.String(info.Command.Payload[1:]), redactMode)
-		}
-		if len(sql) == 0 {
-			continue
-		}
-		lg.Info("exec info", zap.String("sql", sql),
-			zap.String("db", info.Command.CurDB),
-			zap.String("cost", strconv.FormatFloat(float64(info.CostTime)/1000000.0, 'f', 3, 64)),
-			zap.String("ex_time", info.StartTime.Format(outputTimeFormat)))
-	}
-}
-
-// stop is called when replaying commands fails or finishes, so no connection should be running.
->>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 func (r *replay) stop(err error) {
 	r.Lock()
 	defer r.Unlock()

@@ -36,11 +36,7 @@ func (db *mockReportDB) clear() {
 	db.exceptions = exceptions
 }
 
-<<<<<<< HEAD
-func (db *mockReportDB) InsertExceptions(tp conn.ExceptionType, m map[string]*expCollection) error {
-=======
-func (db *mockReportDB) InsertExceptions(startTime time.Time, tp conn.ExceptionType, m map[string]*expCollection, _ config.RedactInfoLogType) error {
->>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
+func (db *mockReportDB) InsertExceptions(tp conn.ExceptionType, m map[string]*expCollection, _ config.RedactInfoLogType) error {
 	db.Lock()
 	defer db.Unlock()
 	exps := db.exceptions[tp]

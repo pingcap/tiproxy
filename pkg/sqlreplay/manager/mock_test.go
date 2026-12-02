@@ -67,13 +67,9 @@ func (m *mockCapture) Start(capture.CaptureConfig) error {
 var _ replay.Replay = (*mockReplay)(nil)
 
 type mockReplay struct {
+	cfg      replay.ReplayConfig
 	progress float64
 	err      error
-<<<<<<< HEAD
-=======
-	done     bool
-	cfg      replay.ReplayConfig
->>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 }
 
 func (m *mockReplay) Close() {

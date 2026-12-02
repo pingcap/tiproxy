@@ -36,14 +36,12 @@ func (h *Server) ConfigSet(c *gin.Context) {
 }
 
 func (h *Server) ConfigGet(c *gin.Context) {
+	cfg := h.mgr.CfgMgr.GetConfig()
 	// TiDB cluster_config uses format=json, while tiproxyctl expects toml (both PUT and GET) by default.
 	// Users can choose the format on TiDB-Dashboard.
 	if strings.EqualFold(c.Query("format"), "json") || c.GetHeader("Accept") == "application/json" {
-		c.JSON(http.StatusOK, h.mgr.CfgMgr.GetConfig())
+		c.JSON(http.StatusOK, cfg)
 	} else {
-<<<<<<< HEAD
-		c.TOML(http.StatusOK, h.mgr.CfgMgr.GetConfig())
-=======
 		// Keep custom config types in their public TOML form instead of their integer backing values.
 		data, err := cfg.ToBytes()
 		if err != nil {
@@ -55,7 +53,6 @@ func (h *Server) ConfigGet(c *gin.Context) {
 			return
 		}
 		c.Data(http.StatusOK, "application/toml; charset=utf-8", data)
->>>>>>> b109b125 (*: Support security.redact-info-log to redact logs (#1438))
 	}
 }
 
