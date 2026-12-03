@@ -150,7 +150,6 @@ func TestPollerRebuildRetriesRegistration(t *testing.T) {
 			require.NotEqual(t, oldFD, p.waitFD())
 			require.NoError(t, syscall.Close(oldFD))
 			require.Zero(t, conn.mode.Load(), "the transient registration failure was exercised")
-			assertOriginalWatch(t, p, reg)
 
 			var wg waitgroup.WaitGroup
 			wg.Run(func() { p.Serve(ctx) })
@@ -161,6 +160,9 @@ func TestPollerRebuildRetriesRegistration(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("watch was not restored after the transient registration failure")
 			}
+			// MOD/ENABLE rewrites the installed watch. Check it only after the
+			// restored registration has already delivered this close.
+			assertOriginalWatch(t, p, reg)
 		})
 	}
 }
