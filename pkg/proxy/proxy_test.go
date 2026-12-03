@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -216,7 +217,13 @@ func TestGracefulCloseConn(t *testing.T) {
 		}()
 		conn, err := server.listeners[0].Accept()
 		require.NoError(t, err)
+<<<<<<< HEAD
 		clientConn := client.NewClientConnection(lg, conn, nil, nil, hsHandler, nil, 0, "", &backend.BCConfig{})
+=======
+		clientConn := client.NewClientConnection(lg, conn, nil, nil, hsHandler, nil, 0, "", &backend.BCConfig{}, nil)
+		// These synthetic connections never run an onConn handler to own cleanup.
+		t.Cleanup(func() { require.NoError(t, clientConn.Close()) })
+>>>>>>> 6ca0c4b7 (proxy: close connections when the peer TCP connection shuts down (#1457))
 		server.mu.clients[1] = clientConn
 		server.mu.Unlock()
 		return clientConn
@@ -228,8 +235,8 @@ func TestGracefulCloseConn(t *testing.T) {
 	clientConn := createClientConn()
 	go func() {
 		server.PreClose()
-		finish <- struct{}{}
 		require.NoError(t, server.Close())
+		finish <- struct{}{}
 	}()
 	select {
 	case <-time.After(300 * time.Millisecond):
@@ -357,6 +364,208 @@ func TestMultiAddr(t *testing.T) {
 	certManager.Close()
 }
 
+<<<<<<< HEAD
+=======
+type pausedReadConn struct {
+	net.Conn
+	started         chan struct{}
+	interrupted     chan struct{}
+	resume          chan struct{}
+	startOnce       sync.Once
+	interruptOnce   sync.Once
+	reading         atomic.Bool
+	closedWhileRead atomic.Bool
+}
+
+func (c *pausedReadConn) Read(p []byte) (int, error) {
+	c.reading.Store(true)
+	defer c.reading.Store(false)
+	c.startOnce.Do(func() { close(c.started) })
+	n, err := c.Conn.Read(p)
+	c.interruptOnce.Do(func() { close(c.interrupted) })
+	// Keep the buffered read in progress after the socket has been interrupted.
+	// Its buffers must remain owned by this connection until the read returns.
+	<-c.resume
+	return n, err
+}
+
+func (c *pausedReadConn) Close() error {
+	if c.reading.Load() {
+		c.closedWhileRead.Store(true)
+	}
+	return c.Conn.Close()
+}
+
+func TestCloseWaitsForConnectionRead(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	certManager := cert.NewCertManager()
+	require.NoError(t, certManager.Init(&config.Config{}, lg, nil))
+	server, err := NewSQLServer(lg, &config.Config{}, certManager, id.NewIDManager(), nil, nil, &mockHsHandler{}, nil, nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	server.cancelFunc = cancel
+	conn, peer := net.Pipe()
+	paused := &pausedReadConn{Conn: conn, started: make(chan struct{}), interrupted: make(chan struct{}), resume: make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(paused.resume) })
+	peerIO := pnet.NewPacketIO(peer, lg, pnet.DefaultConnBufferSize)
+	var closeWG waitgroup.WaitGroup
+	t.Cleanup(func() {
+		resume()
+		require.NoError(t, peerIO.Close())
+		cancel()
+		server.wg.Wait()
+		closeWG.Wait()
+		server.PreClose()
+		require.NoError(t, server.Close())
+		certManager.Close()
+	})
+	server.wg.RunWithRecover(func() { server.onConn(ctx, paused, "test") }, nil, lg)
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(3*time.Second)))
+	_, err = peerIO.ReadPacket()
+	require.NoError(t, err)
+	select {
+	case <-paused.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("connection handler did not start reading")
+	}
+
+	closed := make(chan struct{})
+	var closeErr error
+	closeWG.Run(func() {
+		closeErr = server.Close()
+		close(closed)
+	})
+	select {
+	case <-paused.interrupted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server close did not interrupt the client read")
+	}
+	require.False(t, paused.closedWhileRead.Load(), "Close must not recycle PacketIO buffers while a read is in progress")
+	select {
+	case <-closed:
+		t.Fatal("server close returned before the connection handler exited")
+	default:
+	}
+	resume()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server close did not wait for connection cleanup")
+	}
+	require.NoError(t, closeErr)
+	require.False(t, paused.closedWhileRead.Load())
+	server.mu.RLock()
+	clients := len(server.mu.clients)
+	server.mu.RUnlock()
+	require.Zero(t, clients)
+}
+
+func TestOnConnAfterShutdown(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	certManager := cert.NewCertManager()
+	require.NoError(t, certManager.Init(&config.Config{}, lg, nil))
+	defer certManager.Close()
+	server, err := NewSQLServer(lg, &config.Config{}, certManager, id.NewIDManager(), nil, nil, &mockHsHandler{}, nil, nil)
+	require.NoError(t, err)
+	defer server.PreClose()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	conn, peer := net.Pipe()
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(3*time.Second)))
+	var wg waitgroup.WaitGroup
+	var handshakeBytes int
+	var readErr error
+	wg.Run(func() {
+		defer func() { require.NoError(t, peer.Close()) }()
+		var buf [512]byte
+		handshakeBytes, readErr = peer.Read(buf[:])
+	})
+	server.onConn(ctx, conn, "test")
+	wg.Wait()
+	require.Zero(t, handshakeBytes, "a queued connection must not start its handshake after shutdown")
+	require.ErrorIs(t, readErr, io.EOF)
+	require.Empty(t, server.mu.clients)
+}
+
+func TestPortRange(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	certManager := cert.NewCertManager()
+	err := certManager.Init(&config.Config{}, lg, nil)
+	require.NoError(t, err)
+	start, end := findFreePortRange(t, 3)
+	server, err := NewSQLServer(lg, &config.Config{
+		Proxy: config.ProxyServer{
+			Addr:      fmt.Sprintf("127.0.0.1:%d", start),
+			PortRange: []int{start, end},
+		},
+	}, certManager, id.NewIDManager(), nil, nil, &mockHsHandler{}, nil, nil)
+	require.NoError(t, err)
+	server.Run(context.Background(), nil)
+
+	require.Len(t, server.listeners, 3)
+	ports := make([]int, 0, len(server.listeners))
+	for _, listener := range server.listeners {
+		tcpAddr, ok := listener.Addr().(*net.TCPAddr)
+		require.True(t, ok)
+		ports = append(ports, tcpAddr.Port)
+
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+	}
+	slices.Sort(ports)
+	require.Equal(t, []int{start, start + 1, end}, ports)
+
+	server.PreClose()
+	require.NoError(t, server.Close())
+	certManager.Close()
+}
+
+func TestConnAddrUsesActualListenerAddr(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	certManager := cert.NewCertManager()
+	require.NoError(t, certManager.Init(&config.Config{}, lg, nil))
+
+	var (
+		addrMu   sync.Mutex
+		connAddr string
+	)
+	handler := &mockHsHandler{
+		getRouter: func(ctx backend.ConnContext, _ *pnet.HandshakeResp) (router.Router, error) {
+			addrMu.Lock()
+			connAddr, _ = ctx.Value(backend.ConnContextKeyConnAddr).(string)
+			addrMu.Unlock()
+			return nil, errors.New("no router")
+		},
+	}
+	server, err := NewSQLServer(lg, &config.Config{
+		Proxy: config.ProxyServer{
+			Addr: "127.0.0.1:0",
+		},
+	}, certManager, id.NewIDManager(), nil, nil, handler, nil, nil)
+	require.NoError(t, err)
+	server.Run(context.Background(), nil)
+	defer func() {
+		server.PreClose()
+		require.NoError(t, server.Close())
+		certManager.Close()
+	}()
+
+	_, port, err := net.SplitHostPort(server.listeners[0].Addr().String())
+	require.NoError(t, err)
+	mdb, err := sql.Open("mysql", fmt.Sprintf("root@tcp(127.0.0.1:%s)/test", port))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, mdb.Close()) }()
+
+	require.ErrorContains(t, mdb.Ping(), "no router")
+	require.Eventually(t, func() bool {
+		addrMu.Lock()
+		defer addrMu.Unlock()
+		return connAddr == server.listeners[0].Addr().String()
+	}, 3*time.Second, 10*time.Millisecond)
+}
+
+>>>>>>> 6ca0c4b7 (proxy: close connections when the peer TCP connection shuts down (#1457))
 func TestWatchCfg(t *testing.T) {
 	lg, _ := logger.CreateLoggerForTest(t)
 	hsHandler := backend.NewDefaultHandshakeHandler(nil)

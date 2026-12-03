@@ -11,6 +11,7 @@ import (
 	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
+	"github.com/pingcap/tiproxy/pkg/proxy/peeractive"
 	"github.com/pingcap/tiproxy/pkg/proxy/proxyprotocol"
 )
 
@@ -122,11 +123,6 @@ func (p *packetIO) InPackets() uint64 {
 	return 0
 }
 
-// IsPeerActive implements net.PacketIO.
-func (p *packetIO) IsPeerActive() (bool, error) {
-	return true, nil
-}
-
 // LastKeepAlive implements net.PacketIO.
 func (p *packetIO) LastKeepAlive() config.KeepAlive {
 	return config.KeepAlive{}
@@ -155,6 +151,17 @@ func (p *packetIO) Proxy() *proxyprotocol.Proxy {
 // RemoteAddr implements net.PacketIO.
 func (p *packetIO) RemoteAddr() net.Addr {
 	return &net.TCPAddr{}
+}
+
+// WatchPeerDisconnect implements net.PacketIO. Replay packet IO has no socket.
+func (p *packetIO) WatchPeerDisconnect(*peeractive.Poller, func(peeractive.PeerClose)) {}
+
+// UnwatchPeerDisconnect implements net.PacketIO.
+func (p *packetIO) UnwatchPeerDisconnect() {}
+
+// Abort implements net.PacketIO. Replay packet IO has no underlying socket.
+func (p *packetIO) Abort() error {
+	return nil
 }
 
 // ResetSequence implements net.PacketIO.
