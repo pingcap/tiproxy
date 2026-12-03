@@ -133,8 +133,17 @@ func (p *Poller) shutdown() {
 	p.retired, p.stale = nil, nil
 }
 
-// replaceWaitFD replaces the kqueue descriptor. retryWait restores its watches.
-func (p *Poller) replaceWaitFD(closeOld bool) error {
+// waitDescriptorLost reports that the kqueue descriptor can no longer be waited on.
+// kevent returns EBADF when the number is closed or is not a kqueue. EINVAL is an
+// invalid argument, so that descriptor is still ours and must stay open.
+func waitDescriptorLost(err error) bool {
+	return errors.Is(err, syscall.EBADF)
+}
+
+// replaceWaitFD installs a new kqueue. The previous number is left untouched:
+// it is already closed, or closing it could hit a reused file. retryWait
+// restores watches onto the new descriptor.
+func (p *Poller) replaceWaitFD() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -145,11 +154,7 @@ func (p *Poller) replaceWaitFD(closeOld bool) error {
 		return err
 	}
 	syscall.CloseOnExec(kq)
-	old := p.kq
 	p.kq = kq
-	if closeOld && old >= 0 {
-		_ = syscall.Close(old)
-	}
 	return nil
 }
 
@@ -160,8 +165,8 @@ func (p *Poller) waitFD() int {
 }
 
 func (p *Poller) addLocked(r *Registration) (added bool, err error) {
-	// Reuse the token across a rebuilt kqueue. The old queue is closed, and an
-	// event already queued there is not read again.
+	// Reuse the token across a rebuilt kqueue. The old queue is not read again,
+	// so an event already queued there is not delivered.
 	if r.token == nil {
 		r.token = new(byte)
 		p.byToken[tokenKey(r.token)] = r.id

@@ -114,9 +114,10 @@ func (p *Poller) retryWait(ctx context.Context, wait func() error) error {
 			}
 			err = wait()
 		}
-		// EBADF means the number is already gone. Closing it can hit a reused file.
-		if errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.EINVAL) {
-			if rebuildErr := p.replaceWaitFD(!errors.Is(err, syscall.EBADF)); rebuildErr != nil {
+		// The old number is abandoned. Closing it can close a file that has
+		// since reused the descriptor.
+		if waitDescriptorLost(err) {
+			if rebuildErr := p.replaceWaitFD(); rebuildErr != nil {
 				return rebuildErr
 			}
 			// A healthy replacement does not make a failed registration succeed.

@@ -137,8 +137,17 @@ func (p *Poller) addLocked(r *Registration) (added bool, err error) {
 	return
 }
 
-// replaceWaitFD replaces the epoll descriptor. retryWait restores its watches.
-func (p *Poller) replaceWaitFD(closeOld bool) error {
+// waitDescriptorLost reports that epfd can no longer be waited on.
+// epoll_wait returns EBADF when the number is closed, and EINVAL when it is
+// open but is not an epoll. The number may already belong to another file.
+func waitDescriptorLost(err error) bool {
+	return errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.EINVAL)
+}
+
+// replaceWaitFD installs a new epoll descriptor. The previous number is left
+// untouched: it is already closed, or closing it could hit a reused file.
+// retryWait restores watches onto the new descriptor.
+func (p *Poller) replaceWaitFD() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -148,11 +157,7 @@ func (p *Poller) replaceWaitFD(closeOld bool) error {
 	if err != nil {
 		return err
 	}
-	old := p.epfd
 	p.epfd = fd
-	if closeOld && old >= 0 {
-		_ = syscall.Close(old)
-	}
 	return nil
 }
 
