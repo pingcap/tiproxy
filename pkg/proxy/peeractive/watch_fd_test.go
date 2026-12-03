@@ -136,15 +136,19 @@ func TestPollerRebuildRetriesRegistration(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
+			oldFD := p.waitFD()
 			firstWait := true
 			require.NoError(t, p.retryWait(ctx, func() error {
 				if firstWait {
 					firstWait = false
-					// Inject a wait failure without racing descriptor close and reuse.
-					return syscall.EINVAL
+					// Inject a lost descriptor without closing the live number.
+					// Closing it here can race with reuse; EBADF abandons it.
+					return syscall.EBADF
 				}
 				return nil
 			}))
+			require.NotEqual(t, oldFD, p.waitFD())
+			require.NoError(t, syscall.Close(oldFD))
 			require.Zero(t, conn.mode.Load(), "the transient registration failure was exercised")
 			assertOriginalWatch(t, p, reg)
 
