@@ -6,10 +6,12 @@ package backend
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,6 +23,8 @@ import (
 	"github.com/pingcap/tiproxy/pkg/balance/router"
 	"github.com/pingcap/tiproxy/pkg/metrics"
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
+	"github.com/pingcap/tiproxy/pkg/proxy/peeractive"
+	"github.com/pingcap/tiproxy/pkg/testkit"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
@@ -95,17 +99,11 @@ type countingPacketIO struct {
 type backendCheckPacketIO struct {
 	pnet.PacketIO
 	keepaliveCnt atomic.Int32
-	peerCheckCnt atomic.Int32
 }
 
 func (io *backendCheckPacketIO) SetKeepalive(config.KeepAlive) error {
 	io.keepaliveCnt.Add(1)
 	return nil
-}
-
-func (io *backendCheckPacketIO) IsPeerActive() (bool, error) {
-	io.peerCheckCnt.Add(1)
-	return true, nil
 }
 
 func (cp *countingPacketIO) GracefulClose() error {
@@ -306,13 +304,12 @@ func (ts *backendMgrTester) redirectFail4Proxy(clientIO, backendIO pnet.PacketIO
 
 func (ts *backendMgrTester) checkConnClosed4Proxy(_, _ pnet.PacketIO) error {
 	require.Eventually(ts.t, func() bool {
-		ts.mp.CheckBackend()
 		switch ts.mp.closeStatus.Load() {
 		case statusClosing, statusClosed:
 			return true
 		}
 		return false
-	}, 3*time.Second, 100*time.Millisecond)
+	}, 3*time.Second, 20*time.Millisecond)
 	return nil
 }
 
@@ -332,24 +329,18 @@ func TestBCCheck(t *testing.T) {
 		{
 			original: &BCConfig{},
 			final: &BCConfig{
-				CheckBackendInterval:          CheckBackendInterval,
-				UnhealthyCheckBackendInterval: UnhealthyCheckBackendInterval,
-				DialTimeout:                   DialTimeout,
-				ConnectTimeout:                ConnectTimeout,
+				DialTimeout:    DialTimeout,
+				ConnectTimeout: ConnectTimeout,
 			},
 		},
 		{
 			original: &BCConfig{
-				CheckBackendInterval:          10 * time.Second,
-				UnhealthyCheckBackendInterval: 10 * time.Second,
-				DialTimeout:                   10 * time.Second,
-				ConnectTimeout:                10 * time.Second,
+				DialTimeout:    10 * time.Second,
+				ConnectTimeout: 10 * time.Second,
 			},
 			final: &BCConfig{
-				CheckBackendInterval:          10 * time.Second,
-				UnhealthyCheckBackendInterval: 10 * time.Second,
-				DialTimeout:                   10 * time.Second,
-				ConnectTimeout:                10 * time.Second,
+				DialTimeout:    10 * time.Second,
+				ConnectTimeout: 10 * time.Second,
 			},
 		},
 	}
@@ -364,33 +355,21 @@ func TestCheckBackend(t *testing.T) {
 	backendIO := &backendCheckPacketIO{}
 	backendInst := &mockBackendInst{}
 	backendInst.setHealthy(true)
-	mgr := &BackendConnManager{
-		config: &BCConfig{
-			CheckBackendInterval:          time.Hour,
-			UnhealthyCheckBackendInterval: time.Second,
-		},
-	}
+	mgr := &BackendConnManager{config: &BCConfig{}}
 	mgr.publishBackend(backendIO, backendInst)
-	mgr.lastActiveTime = time.Now().Add(-2 * time.Second)
 
-	// A healthy backend is not due for a peer check yet.
 	mgr.CheckBackend()
 	require.Equal(t, int32(1), backendIO.keepaliveCnt.Load())
-	require.Zero(t, backendIO.peerCheckCnt.Load())
 
-	// An unhealthy backend uses the shorter interval and is checked immediately.
 	backendInst.setHealthy(false)
 	mgr.CheckBackend()
 	require.Equal(t, int32(2), backendIO.keepaliveCnt.Load())
-	require.Equal(t, int32(1), backendIO.peerCheckCnt.Load())
 
-	// A busy connection still receives the health policy, but the peer check does not wait for the lock.
+	// Keepalive is applied without waiting for a command or migration to release the lock.
 	mgr.processLock.Lock()
-	mgr.lastActiveTime = time.Now().Add(-2 * time.Hour)
 	mgr.CheckBackend()
 	mgr.processLock.Unlock()
 	require.Equal(t, int32(3), backendIO.keepaliveCnt.Load())
-	require.Equal(t, int32(1), backendIO.peerCheckCnt.Load())
 }
 
 // Test that redirection succeeds immediately if the session is redirect-able.
@@ -554,6 +533,89 @@ func TestRedirectInTxn(t *testing.T) {
 	}
 
 	ts.runTests(runners)
+}
+
+func TestClientDisconnectDuringRedirect(t *testing.T) {
+	for _, beforePublish := range []bool{true, false} {
+		t.Run(fmt.Sprintf("before_publish=%v", beforePublish), func(t *testing.T) {
+			poller := startPeerShutdownWatcher(t)
+			ts := newBackendMgrTester(t, func(cfg *testConfig) {
+				cfg.proxyConfig.bcConfig.PeerPoller = poller
+			})
+			ts.runTests([]runner{{
+				client:  ts.mc.authenticate,
+				proxy:   ts.firstHandshake4Proxy,
+				backend: ts.handshake4Backend,
+			}})
+			ts.mp.SetEventReceiver(nil)
+
+			backendClosed := make(chan struct{})
+			if !beforePublish {
+				ts.mp.handler.onHandshake = func(_ ConnContext, _ string, err error, _ ErrorSource) {
+					require.NoError(t, err)
+					require.NoError(t, ts.tc.clientIO.Abort())
+					select {
+					case <-backendClosed:
+					case <-time.After(5 * time.Second):
+						t.Error("client disconnect did not close the published backend")
+					}
+				}
+			}
+			ts.mp.cmdProcessor.serverStatus = StatusInTrans
+			backendInst := router.BackendInst(newMockBackendInst(ts))
+			ts.mp.redirectInfo.Store(&backendInst)
+
+			var executeErr error
+			var closeStatus int32
+			ts.runAndCheck(t, func(t *testing.T, ts *testSuite) {
+				require.NoError(t, ts.mc.err)
+				require.NoError(t, ts.mb.err)
+				require.NoError(t, ts.mp.err)
+				require.ErrorIs(t, executeErr, ErrClosing)
+				require.Equal(t, statusClosing, closeStatus)
+				require.Equal(t, SrcClientNetwork, ts.mp.QuitSource())
+			}, func(packetIO pnet.PacketIO) error {
+				packetIO.ResetSequence()
+				return packetIO.WritePacket(pnet.MakeQueryPacket("begin"), true)
+			}, func(packetIO pnet.PacketIO) error {
+				// Complete the internal COMMIT and SHOW SESSION_STATES on the old backend.
+				require.NoError(t, ts.respondWithNoTxn4Backend(packetIO))
+				ts.mb.respondType = responseTypeResultSet
+				require.NoError(t, ts.mb.respond(packetIO))
+				require.NoError(t, ts.handshake4Backend(packetIO))
+				newBackendIO := ts.tc.backendIO
+				defer close(backendClosed)
+				defer func() { _ = newBackendIO.Close() }()
+				if beforePublish {
+					// The new socket is not published until its session state is restored.
+					newBackendIO.ResetSequence()
+					request, err := newBackendIO.ReadPacket()
+					require.NoError(t, err)
+					require.Equal(t, pnet.ComQuery.Byte(), request[0])
+					require.True(t, strings.HasPrefix(string(request[1:]), "SET SESSION_STATES"))
+					require.NoError(t, ts.tc.clientIO.Abort())
+					_, err = packetIO.ReadPacket()
+					require.True(t, pnet.IsDisconnectError(err))
+					require.NoError(t, newBackendIO.WritePacket(pnet.MakeOKPacket(0, pnet.OKHeader), true))
+				} else {
+					require.NoError(t, ts.respondWithNoTxn4Backend(newBackendIO))
+				}
+				// Only session restoration may reach the new backend, never the held BEGIN.
+				newBackendIO.ResetSequence()
+				request, err := newBackendIO.ReadPacket()
+				require.True(t, pnet.IsDisconnectError(err))
+				require.Empty(t, request)
+				return nil
+			}, func(clientIO, _ pnet.PacketIO) error {
+				clientIO.ResetSequence()
+				_, executeErr = ts.mp.ExecuteCmd(context.Background())
+				closeStatus = ts.mp.closeStatus.Load()
+				err := ts.mp.Close()
+				ts.closed = true
+				return err
+			})
+		})
+	}
 }
 
 // Test that the client handshake fails.
@@ -1489,74 +1551,135 @@ func TestGetBackendIOUsesBackendDialContext(t *testing.T) {
 	require.Equal(t, "tidb-a.test:4000", gotAddr)
 }
 
+func startPeerShutdownWatcher(t *testing.T) *peeractive.Poller {
+	t.Helper()
+	poller, err := peeractive.NewPoller()
+	require.NoError(t, err)
+	if poller == nil {
+		t.Skip("peer shutdown watcher is not available on this platform")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		poller.Serve(ctx)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return poller
+}
+
+type blockedWatchConn struct {
+	net.Conn
+	registered chan struct{}
+	resume     chan struct{}
+	once       sync.Once
+}
+
+func (c *blockedWatchConn) SyscallConn() (syscall.RawConn, error) {
+	raw, err := c.Conn.(syscall.Conn).SyscallConn()
+	return &blockedWatchRawConn{RawConn: raw, conn: c}, err
+}
+
+type blockedWatchRawConn struct {
+	syscall.RawConn
+	conn *blockedWatchConn
+}
+
+func (c *blockedWatchRawConn) Control(f func(uintptr)) error {
+	err := c.RawConn.Control(f)
+	// Pause after ADD releases the original FD. PacketIO.Close must wait for
+	// Watch to publish its registration so it can DEL before closing the socket.
+	c.conn.once.Do(func() {
+		close(c.conn.registered)
+		<-c.conn.resume
+	})
+	return err
+}
+
+func TestWatchPacketIOConcurrentClose(t *testing.T) {
+	poller := startPeerShutdownWatcher(t)
+	for _, abort := range []bool{false, true} {
+		t.Run(fmt.Sprintf("abort=%v", abort), func(t *testing.T) {
+			closed, readDone := make(chan struct{}), make(chan struct{})
+			testkit.TestTCPConn(t, func(t *testing.T, conn net.Conn) {
+				blocked := &blockedWatchConn{Conn: conn, registered: make(chan struct{}), resume: make(chan struct{})}
+				packetIO := pnet.NewPacketIO(blocked, zap.NewNop(), 0)
+				defer func() { require.NoError(t, packetIO.Close()) }()
+				var wg waitgroup.WaitGroup
+				wg.Run(func() { packetIO.WatchPeerDisconnect(poller, func(peeractive.PeerClose) {}) })
+				<-blocked.registered
+				closeStarted, closeResult := make(chan struct{}), make(chan error, 1)
+				wg.Run(func() {
+					close(closeStarted)
+					if abort {
+						closeResult <- packetIO.Abort()
+					} else {
+						closeResult <- packetIO.Close()
+					}
+				})
+				<-closeStarted
+				var closeErr error
+				select {
+				case closeErr = <-closeResult:
+					close(blocked.resume)
+					t.Error("close completed before the pending watch published its registration")
+				case <-time.After(100 * time.Millisecond):
+					// A synchronized close waits for the pending registration to finish.
+					close(blocked.resume)
+					closeErr = <-closeResult
+				}
+				wg.Wait()
+				close(closed)
+				<-readDone
+				require.NoError(t, closeErr)
+			}, func(t *testing.T, conn net.Conn) {
+				defer close(readDone)
+				<-closed
+				require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+				var b [1]byte
+				_, err := conn.Read(b[:])
+				require.ErrorIs(t, err, io.EOF, "a pending watch must not keep a closed socket alive")
+			}, 1)
+		})
+	}
+}
+
+func TestWatchPacketIOAfterUnwatch(t *testing.T) {
+	poller := startPeerShutdownWatcher(t)
+	closed, readDone := make(chan struct{}), make(chan struct{})
+	testkit.TestTCPConn(t, func(t *testing.T, conn net.Conn) {
+		packetIO := pnet.NewPacketIO(conn, zap.NewNop(), 0)
+		defer func() { require.NoError(t, packetIO.Close()) }()
+		packetIO.UnwatchPeerDisconnect()
+		packetIO.WatchPeerDisconnect(poller, func(peeractive.PeerClose) {})
+		require.NoError(t, conn.Close())
+		close(closed)
+		<-readDone
+	}, func(t *testing.T, conn net.Conn) {
+		defer close(readDone)
+		<-closed
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+		var b [1]byte
+		_, err := conn.Read(b[:])
+		require.ErrorIs(t, err, io.EOF, "unwatch must prevent registration before the original socket closes")
+	}, 1)
+}
+
 func TestBackendInactive(t *testing.T) {
+	poller := startPeerShutdownWatcher(t)
 	ts := newBackendMgrTester(t, func(config *testConfig) {
-		config.proxyConfig.bcConfig.CheckBackendInterval = 10 * time.Millisecond
+		config.proxyConfig.bcConfig.PeerPoller = poller
 	})
 	runners := []runner{
-		// 1st handshake
 		{
 			client:  ts.mc.authenticate,
 			proxy:   ts.firstHandshake4Proxy,
 			backend: ts.handshake4Backend,
 		},
-		// do some queries and the interval is less than checkBackendInterval
-		{
-			client: func(packetIO pnet.PacketIO) error {
-				for range 10 {
-					time.Sleep(5 * time.Millisecond)
-					if err := ts.mc.request(packetIO); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-			proxy: func(clientIO, backendIO pnet.PacketIO) error {
-				for range 10 {
-					if err := ts.forwardCmd4Proxy(clientIO, backendIO); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-			backend: func(packetIO pnet.PacketIO) error {
-				for range 10 {
-					if err := ts.respondWithNoTxn4Backend(packetIO); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-		},
-		// do some queries and the interval is longer than checkBackendInterval
-		{
-			client: func(packetIO pnet.PacketIO) error {
-				for range 5 {
-					time.Sleep(30 * time.Millisecond)
-					if err := ts.mc.request(packetIO); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-			proxy: func(clientIO, backendIO pnet.PacketIO) error {
-				for range 5 {
-					if err := ts.forwardCmd4Proxy(clientIO, backendIO); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-			backend: func(packetIO pnet.PacketIO) error {
-				for range 5 {
-					if err := ts.respondWithNoTxn4Backend(packetIO); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-		},
-		// close the backend and the client connection will close
+		// The backend TCP close is reported by the shutdown watcher.
 		{
 			proxy: ts.checkConnClosed4Proxy,
 			backend: func(packetIO pnet.PacketIO) error {
@@ -1571,6 +1694,103 @@ func TestBackendInactive(t *testing.T) {
 		},
 	}
 	ts.runTests(runners)
+}
+
+func TestBackendDisconnectDuringCommand(t *testing.T) {
+	for _, mysqlErr := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mysql_error=%v", mysqlErr), func(t *testing.T) {
+			ts := newBackendMgrTester(t)
+			response := pnet.MakeOKPacket(0, pnet.OKHeader)
+			if mysqlErr {
+				response = pnet.MakeErrPacket(mysql.NewDefaultError(mysql.ER_UNKNOWN_ERROR))
+			}
+			ts.runTests([]runner{
+				{client: ts.mc.authenticate, proxy: ts.firstHandshake4Proxy, backend: ts.handshake4Backend},
+				{
+					client: func(packetIO pnet.PacketIO) error {
+						packetIO.ResetSequence()
+						require.NoError(t, packetIO.WritePacket(pnet.MakeQueryPacket("commit"), true))
+						packet, err := packetIO.ReadPacket()
+						require.NoError(t, err)
+						require.Equal(t, response, packet, "the final response must reach the client before shutdown")
+						return nil
+					},
+					proxy: func(clientIO, _ pnet.PacketIO) error {
+						clientIO.ResetSequence()
+						_, err := ts.mp.ExecuteCmd(context.Background())
+						require.ErrorIs(t, err, ErrClosing)
+						require.Equal(t, SrcBackendNetwork, ts.mp.QuitSource())
+						require.Equal(t, statusClosing, ts.mp.closeStatus.Load())
+						return nil
+					},
+					backend: func(packetIO pnet.PacketIO) error {
+						packetIO.ResetSequence()
+						_, err := packetIO.ReadPacket()
+						require.NoError(t, err)
+						// Force the notification before response forwarding, without relying on FIN timing.
+						ts.mp.onBackendDisconnect(ts.mp.loadBackendIO(), peeractive.PeerClose{})
+						require.Equal(t, statusActive, ts.mp.closeStatus.Load())
+						return packetIO.WritePacket(response, true)
+					},
+				},
+			})
+		})
+	}
+}
+
+func TestBackendDisconnectAfterRedirect(t *testing.T) {
+	ts := newBackendMgrTester(t)
+	var oldBackendIO pnet.PacketIO
+	ts.runTests([]runner{
+		{client: ts.mc.authenticate, proxy: ts.firstHandshake4Proxy, backend: ts.handshake4Backend},
+		{
+			proxy: func(clientIO, backendIO pnet.PacketIO) error {
+				oldBackendIO = ts.mp.loadBackendIO()
+				return ts.redirectSucceed4Proxy(clientIO, backendIO)
+			},
+			backend: ts.redirectSucceed4Backend,
+		},
+		{
+			client: ts.mc.request,
+			proxy: func(clientIO, backendIO pnet.PacketIO) error {
+				// Unwatch cannot cancel a callback that was already running before migration.
+				ts.mp.onBackendDisconnect(oldBackendIO, peeractive.PeerClose{})
+				require.Equal(t, SrcNone, ts.mp.QuitSource())
+				require.Equal(t, statusActive, ts.mp.closeStatus.Load())
+				return ts.forwardCmd4Proxy(clientIO, backendIO)
+			},
+			backend: ts.respondWithNoTxn4Backend,
+		},
+	})
+}
+
+func TestQuitIgnoresBackendDisconnect(t *testing.T) {
+	ts := newBackendMgrTester(t)
+	ts.mc.cmd = pnet.ComQuit
+	ts.runTests([]runner{
+		{client: ts.mc.authenticate, proxy: ts.firstHandshake4Proxy, backend: ts.handshake4Backend},
+		{
+			client: ts.mc.request,
+			proxy: func(clientIO, _ pnet.PacketIO) error {
+				clientIO.ResetSequence()
+				cmd, err := ts.mp.ExecuteCmd(context.Background())
+				require.NoError(t, err)
+				require.Equal(t, pnet.ComQuit, cmd)
+				// A callback already in progress may arrive after ExecuteCmd returns.
+				ts.mp.onBackendDisconnect(ts.mp.loadBackendIO(), peeractive.PeerClose{})
+				require.Equal(t, SrcNone, ts.mp.QuitSource())
+				require.Equal(t, statusActive, ts.mp.closeStatus.Load())
+				return nil
+			},
+			backend: func(packetIO pnet.PacketIO) error {
+				packetIO.ResetSequence()
+				packet, err := packetIO.ReadPacket()
+				require.NoError(t, err)
+				require.Equal(t, []byte{pnet.ComQuit.Byte()}, packet)
+				return nil
+			},
+		},
+	})
 }
 
 func TestKeepAlive(t *testing.T) {
