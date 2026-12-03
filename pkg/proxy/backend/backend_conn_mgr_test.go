@@ -98,22 +98,6 @@ func (io *backendCheckPacketIO) SetKeepalive(config.KeepAlive) error {
 	return nil
 }
 
-<<<<<<< HEAD
-func (io *backendCheckPacketIO) IsPeerActive() (bool, error) {
-	io.peerCheckCnt.Add(1)
-	return true, nil
-=======
-func (cp *countingPacketIO) GracefulClose() error {
-	cp.gracefulCloseCnt.Add(1)
-	return nil
-}
-
-func (cp *countingPacketIO) Close() error {
-	cp.closeCnt.Add(1)
-	return nil
->>>>>>> 6ca0c4b7 (proxy: close connections when the peer TCP connection shuts down (#1457))
-}
-
 func newMockBackendInst(ts *backendMgrTester) *mockBackendInst {
 	mbi := &mockBackendInst{
 		addr: ts.tc.backendListener.Addr().String(),
@@ -311,35 +295,15 @@ func TestBCCheck(t *testing.T) {
 		{
 			original: &BCConfig{},
 			final: &BCConfig{
-<<<<<<< HEAD
-				CheckBackendInterval:          CheckBackendInterval,
-				UnhealthyCheckBackendInterval: UnhealthyCheckBackendInterval,
-				ConnectTimeout:                ConnectTimeout,
-=======
-				DialTimeout:    DialTimeout,
 				ConnectTimeout: ConnectTimeout,
->>>>>>> 6ca0c4b7 (proxy: close connections when the peer TCP connection shuts down (#1457))
 			},
 		},
 		{
 			original: &BCConfig{
-<<<<<<< HEAD
-				CheckBackendInterval:          10 * time.Second,
-				UnhealthyCheckBackendInterval: 10 * time.Second,
-				ConnectTimeout:                10 * time.Second,
-			},
-			final: &BCConfig{
-				CheckBackendInterval:          10 * time.Second,
-				UnhealthyCheckBackendInterval: 10 * time.Second,
-				ConnectTimeout:                10 * time.Second,
-=======
-				DialTimeout:    10 * time.Second,
 				ConnectTimeout: 10 * time.Second,
 			},
 			final: &BCConfig{
-				DialTimeout:    10 * time.Second,
 				ConnectTimeout: 10 * time.Second,
->>>>>>> 6ca0c4b7 (proxy: close connections when the peer TCP connection shuts down (#1457))
 			},
 		},
 	}
@@ -546,7 +510,7 @@ func (c *writeNotifyConn) Write(p []byte) (int, error) {
 }
 
 func TestClientDisconnectDuringWrite(t *testing.T) {
-	mgr := NewBackendConnManager(zap.NewNop(), &DefaultHandshakeHandler{}, nil, 1, &BCConfig{}, nil)
+	mgr := NewBackendConnManager(zap.NewNop(), &DefaultHandshakeHandler{}, nil, 1, &BCConfig{})
 	conn, clientPeer := net.Pipe()
 	backendConn, backendPeer := net.Pipe()
 	writeStarted := make(chan struct{})
@@ -1500,47 +1464,6 @@ func TestGetBackendIO(t *testing.T) {
 	}
 }
 
-<<<<<<< HEAD
-=======
-func TestGetBackendIOUsesBackendDialContext(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, listener.Close()) }()
-
-	rt := router.NewStaticRouter([]string{"tidb-a.test:4000"})
-	handler := &CustomHandshakeHandler{
-		getRouter: func(ctx ConnContext, resp *pnet.HandshakeResp) (router.Router, error) {
-			return rt, nil
-		},
-	}
-	lg, _ := logger.CreateLoggerForTest(t)
-	var gotCluster, gotAddr string
-	mgr := NewBackendConnManager(lg, handler, &mockCapture{}, 0, &BCConfig{
-		ConnectTimeout: time.Second,
-		DialContext: func(ctx context.Context, backendInst router.BackendInst, addr string) (net.Conn, error) {
-			gotCluster = backendInst.ClusterName()
-			gotAddr = addr
-			var dialer net.Dialer
-			return dialer.DialContext(ctx, "tcp", listener.Addr().String())
-		},
-	}, nil)
-
-	acceptedCh := make(chan error, 1)
-	go func() {
-		conn, err := listener.Accept()
-		if err == nil {
-			err = conn.Close()
-		}
-		acceptedCh <- err
-	}()
-	io, err := mgr.getBackendIO(context.Background(), mgr, nil)
-	require.NoError(t, err)
-	require.NoError(t, io.Close())
-	require.NoError(t, <-acceptedCh)
-	require.Empty(t, gotCluster)
-	require.Equal(t, "tidb-a.test:4000", gotAddr)
-}
-
 func startPeerShutdownWatcher(t *testing.T) *peeractive.Poller {
 	t.Helper()
 	poller, err := peeractive.NewPoller(nil)
@@ -1676,7 +1599,6 @@ func TestWatchPacketIOAfterUnwatch(t *testing.T) {
 	}, 1)
 }
 
->>>>>>> 6ca0c4b7 (proxy: close connections when the peer TCP connection shuts down (#1457))
 func TestBackendInactive(t *testing.T) {
 	poller := startPeerShutdownWatcher(t)
 	ts := newBackendMgrTester(t, func(config *testConfig) {
@@ -1688,67 +1610,7 @@ func TestBackendInactive(t *testing.T) {
 			proxy:   ts.firstHandshake4Proxy,
 			backend: ts.handshake4Backend,
 		},
-<<<<<<< HEAD
-		// do some queries and the interval is less than checkBackendInterval
-		{
-			client: func(packetIO pnet.PacketIO) error {
-				for i := 0; i < 10; i++ {
-					time.Sleep(5 * time.Millisecond)
-					if err := ts.mc.request(packetIO); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-			proxy: func(clientIO, backendIO pnet.PacketIO) error {
-				for i := 0; i < 10; i++ {
-					if err := ts.forwardCmd4Proxy(clientIO, backendIO); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-			backend: func(packetIO pnet.PacketIO) error {
-				for i := 0; i < 10; i++ {
-					if err := ts.respondWithNoTxn4Backend(packetIO); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-		},
-		// do some queries and the interval is longer than checkBackendInterval
-		{
-			client: func(packetIO pnet.PacketIO) error {
-				for i := 0; i < 5; i++ {
-					time.Sleep(30 * time.Millisecond)
-					if err := ts.mc.request(packetIO); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-			proxy: func(clientIO, backendIO pnet.PacketIO) error {
-				for i := 0; i < 5; i++ {
-					if err := ts.forwardCmd4Proxy(clientIO, backendIO); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-			backend: func(packetIO pnet.PacketIO) error {
-				for i := 0; i < 5; i++ {
-					if err := ts.respondWithNoTxn4Backend(packetIO); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-		},
-		// close the backend and the client connection will close
-=======
 		// The backend TCP close is reported by the shutdown watcher.
->>>>>>> 6ca0c4b7 (proxy: close connections when the peer TCP connection shuts down (#1457))
 		{
 			proxy: ts.checkConnClosed4Proxy,
 			backend: func(packetIO pnet.PacketIO) error {

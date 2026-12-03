@@ -285,32 +285,14 @@ func (s *SQLServer) onConn(ctx context.Context, conn net.Conn, addr string) {
 			zap.String("addr", addr))
 		clientConn := client.NewClientConnection(logger.Named("conn"), conn, s.certMgr.ServerSQLTLS(), s.certMgr.SQLTLS(),
 			s.hsHandler, s.cpt, connID, addr, &backend.BCConfig{
-<<<<<<< HEAD
 				ProxyProtocol:      s.mu.proxyProtocol,
 				RequireBackendTLS:  s.mu.requireBackendTLS,
 				HealthyKeepAlive:   s.mu.healthyKeepAlive,
 				UnhealthyKeepAlive: s.mu.unhealthyKeepAlive,
 				ConnBufferSize:     s.mu.connBufferSize,
+				PeerPoller:         s.peerPoller,
 				ShuttingDown:       s.shuttingDown.Load,
 			})
-=======
-				ProxyProtocol:       s.mu.proxyProtocol,
-				RequireBackendTLS:   s.mu.requireBackendTLS,
-				HealthyKeepAlive:    s.mu.healthyKeepAlive,
-				UnhealthyKeepAlive:  s.mu.unhealthyKeepAlive,
-				ConnBufferSize:      s.mu.connBufferSize,
-				FromPublicEndpoints: s.fromPublicEndpoint,
-				ShuttingDown:        s.shuttingDown.Load,
-				PeerPoller:          s.peerPoller,
-				DialContext: func(ctx context.Context, backendInst router.BackendInst, addr string) (net.Conn, error) {
-					if s.dialer != nil {
-						return s.dialer.DialContext(ctx, "tcp", addr, backendInst.ClusterName())
-					}
-					var dialer net.Dialer
-					return dialer.DialContext(ctx, "tcp", addr)
-				},
-			}, s.meter)
->>>>>>> 6ca0c4b7 (proxy: close connections when the peer TCP connection shuts down (#1457))
 		s.mu.clients[connID] = clientConn
 		if s.connMemory != nil {
 			connBufferMemDelta := clientConn.EstimatedMem()
