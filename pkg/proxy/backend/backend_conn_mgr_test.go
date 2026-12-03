@@ -535,6 +535,62 @@ func TestRedirectInTxn(t *testing.T) {
 	ts.runTests(runners)
 }
 
+type writeNotifyConn struct {
+	net.Conn
+	writeStarted chan struct{}
+	once         sync.Once
+}
+
+func (c *writeNotifyConn) Write(p []byte) (int, error) {
+	c.once.Do(func() { close(c.writeStarted) })
+	return c.Conn.Write(p)
+}
+
+func TestClientDisconnectDuringWrite(t *testing.T) {
+	mgr := NewBackendConnManager(zap.NewNop(), &DefaultHandshakeHandler{}, nil, 1, &BCConfig{}, nil)
+	conn, clientPeer := net.Pipe()
+	backendConn, backendPeer := net.Pipe()
+	writeStarted := make(chan struct{})
+	clientIO := pnet.PacketIO(pnet.NewPacketIO(&writeNotifyConn{Conn: conn, writeStarted: writeStarted}, zap.NewNop(), 0))
+	backendIO := pnet.NewPacketIO(backendConn, zap.NewNop(), 0)
+	mgr.clientIO.Store(&clientIO)
+	mgr.backendSnap.Store(&backendSnap{io: backendIO})
+	writeDone := make(chan error, 1)
+	var wg waitgroup.WaitGroup
+	defer func() {
+		// Unblock the writer even when an assertion fails, before releasing its buffers.
+		require.NoError(t, clientPeer.Close())
+		require.NoError(t, backendPeer.Close())
+		wg.Wait()
+		require.NoError(t, clientIO.Close())
+		require.NoError(t, mgr.Close())
+	}()
+	wg.Run(func() {
+		writeDone <- clientIO.WritePacket(pnet.MakeOKPacket(0, pnet.OKHeader), true)
+	})
+	select {
+	case <-writeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("client response write did not start")
+	}
+	// Keep the receive direction open without reading, as with a TCP half-close.
+	// net.Pipe makes the blocked response write deterministic.
+	require.NoError(t, backendPeer.SetReadDeadline(time.Now().Add(time.Second)))
+	mgr.onClientDisconnect(peeractive.PeerClose{})
+	require.Equal(t, statusClosing, mgr.closeStatus.Load())
+	require.Equal(t, SrcClientNetwork, mgr.QuitSource())
+	require.False(t, mgr.ForceClose(), "the disconnect callback must interrupt I/O itself")
+	select {
+	case err := <-writeDone:
+		require.Error(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("client disconnect did not interrupt the response write")
+	}
+	var b [1]byte
+	_, err := backendPeer.Read(b[:])
+	require.ErrorIs(t, err, io.EOF, "client disconnect must still abort the backend")
+}
+
 func TestClientDisconnectDuringRedirect(t *testing.T) {
 	for _, beforePublish := range []bool{true, false} {
 		t.Run(fmt.Sprintf("before_publish=%v", beforePublish), func(t *testing.T) {
@@ -1660,7 +1716,9 @@ func (c *syscallCountConn) SyscallConn() (syscall.RawConn, error) {
 func TestWatchPacketIOAfterUnwatch(t *testing.T) {
 	poller := startPeerShutdownWatcher(t)
 	closed, readDone := make(chan struct{}), make(chan struct{})
+	signalClosed := sync.OnceFunc(func() { close(closed) })
 	testkit.TestTCPConn(t, func(t *testing.T, conn net.Conn) {
+		defer signalClosed()
 		wrapped := &syscallCountConn{Conn: conn}
 		stopped := pnet.NewPacketIO(wrapped, zap.NewNop(), 0)
 		stopped.UnwatchPeerDisconnect()
@@ -1672,7 +1730,7 @@ func TestWatchPacketIOAfterUnwatch(t *testing.T) {
 		require.NotZero(t, wrapped.calls.Load(), "watch registration calls SyscallConn")
 		require.NoError(t, fresh.Close())
 		require.NoError(t, stopped.Close())
-		close(closed)
+		signalClosed()
 		<-readDone
 	}, func(t *testing.T, conn net.Conn) {
 		defer close(readDone)
