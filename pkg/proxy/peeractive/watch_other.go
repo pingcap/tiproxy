@@ -8,6 +8,8 @@ package peeractive
 import (
 	"context"
 	"net"
+
+	"go.uber.org/zap"
 )
 
 var eventBits []eventBit
@@ -20,7 +22,7 @@ type Poller struct{}
 type Registration struct{}
 
 // NewPoller reports that this system has no peer shutdown watcher.
-func NewPoller() (*Poller, error) { return nil, nil }
+func NewPoller(*zap.Logger) (*Poller, error) { return nil, nil }
 
 // Serve blocks until ctx is cancelled.
 func (p *Poller) Serve(ctx context.Context) {

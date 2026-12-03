@@ -8,11 +8,14 @@ package peeractive
 import (
 	"context"
 	"errors"
+	"net"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 // kqueue reports a peer shutdown through EVFILT_READ with EV_EOF. The EOF flag
@@ -56,12 +59,14 @@ type Poller struct {
 	retired []*byte
 	stale   []*byte
 	nextID  atomic.Uint64
+	logger  *zap.Logger
 	kq      int
 	closed  bool
 }
 
 // NewPoller creates a poller. It does not start the wait loop.
-func NewPoller() (*Poller, error) {
+// A nil logger discards wait failures.
+func NewPoller(logger *zap.Logger) (*Poller, error) {
 	kq, err := syscall.Kqueue()
 	if err != nil {
 		return nil, err
@@ -69,6 +74,7 @@ func NewPoller() (*Poller, error) {
 	syscall.CloseOnExec(kq)
 	return &Poller{
 		kq:      kq,
+		logger:  logger,
 		regs:    make(map[uint64]*Registration),
 		byConn:  make(map[uintptr]uint64),
 		byToken: make(map[uintptr]uint64),
@@ -77,6 +83,7 @@ func NewPoller() (*Poller, error) {
 
 // Serve reads shutdown events until ctx is cancelled, then closes the poller.
 // Events wake the wait immediately; the timeout bounds each wait before checking cancellation.
+// A wait error retries. A broken kqueue descriptor is replaced first.
 func (p *Poller) Serve(ctx context.Context) {
 	if p == nil {
 		<-ctx.Done()
@@ -86,13 +93,15 @@ func (p *Poller) Serve(ctx context.Context) {
 
 	events := make([]syscall.Kevent_t, 128)
 	for ctx.Err() == nil {
-		// Rebuild the timeout each wait. Some kernels write the remaining time back.
-		timeout := syscall.NsecToTimespec(int64(200 * time.Millisecond))
-		n, err := syscall.Kevent(p.kq, nil, events, &timeout)
+		var n int
+		err := p.retryWait(ctx, func() error {
+			// Rebuild the timeout each wait. Some kernels write the remaining time back.
+			timeout := syscall.NsecToTimespec(int64(200 * time.Millisecond))
+			var err error
+			n, err = syscall.Kevent(p.kq, nil, events, &timeout)
+			return err
+		})
 		if err != nil {
-			if errors.Is(err, syscall.EINTR) {
-				continue
-			}
 			return
 		}
 		for i := range n {
@@ -124,9 +133,39 @@ func (p *Poller) shutdown() {
 	p.retired, p.stale = nil, nil
 }
 
+// replaceWaitFD replaces the kqueue descriptor. retryWait restores its watches.
+func (p *Poller) replaceWaitFD(closeOld bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return net.ErrClosed
+	}
+	kq, err := syscall.Kqueue()
+	if err != nil {
+		return err
+	}
+	syscall.CloseOnExec(kq)
+	old := p.kq
+	p.kq = kq
+	if closeOld && old >= 0 {
+		_ = syscall.Close(old)
+	}
+	return nil
+}
+
+func (p *Poller) waitFD() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.kq
+}
+
 func (p *Poller) addLocked(r *Registration) (added bool, err error) {
-	r.token = new(byte)
-	p.byToken[tokenKey(r.token)] = r.id
+	// Reuse the token across a rebuilt kqueue. The old queue is closed, and an
+	// event already queued there is not read again.
+	if r.token == nil {
+		r.token = new(byte)
+		p.byToken[tokenKey(r.token)] = r.id
+	}
 	err = r.control(func(fd int) error {
 		var ev syscall.Kevent_t
 		syscall.SetKevent(&ev, fd, syscall.EVFILT_READ, syscall.EV_ADD|syscall.EV_CLEAR)

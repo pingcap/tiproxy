@@ -1553,7 +1553,7 @@ func TestGetBackendIOUsesBackendDialContext(t *testing.T) {
 
 func startPeerShutdownWatcher(t *testing.T) *peeractive.Poller {
 	t.Helper()
-	poller, err := peeractive.NewPoller()
+	poller, err := peeractive.NewPoller(nil)
 	require.NoError(t, err)
 	if poller == nil {
 		t.Skip("peer shutdown watcher is not available on this platform")

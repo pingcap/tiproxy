@@ -23,7 +23,7 @@ import (
 
 func idlePoller(t *testing.T) *Poller {
 	t.Helper()
-	p, err := NewPoller()
+	p, err := NewPoller(nil)
 	require.NoError(t, err)
 	t.Cleanup(p.shutdown)
 	// Exercise both halves of epoll's user data word.
@@ -48,6 +48,117 @@ func pairFromListener(t *testing.T, ln net.Listener) (net.Conn, net.Conn) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = server.Close() })
 	return client, server
+}
+
+func TestPollerRebuildsAfterWaitError(t *testing.T) {
+	p, err := NewPoller(nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var wg waitgroup.WaitGroup
+	wg.Run(func() {
+		p.Serve(ctx)
+		close(done)
+	})
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("poller Serve did not return")
+		}
+	})
+
+	ln := pairListener(t)
+	cli, srv := pairFromListener(t, ln)
+	got := make(chan struct{}, 1)
+	reg, err := p.Watch(cli, func(PeerClose) {
+		select {
+		case got <- struct{}{}:
+		default:
+		}
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reg.Unwatch() })
+
+	// Serve is blocked on this descriptor. Closing it fails the wait.
+	// The peer is closed after the replacement is installed, so the restored
+	// registration has to observe a new shutdown.
+	time.Sleep(50 * time.Millisecond)
+	require.NoError(t, syscall.Close(p.waitFD()))
+	time.Sleep(500 * time.Millisecond)
+	require.NoError(t, srv.Close())
+	select {
+	case <-got:
+	case <-time.After(3 * time.Second):
+		t.Fatal("existing watch was not restored after the poller descriptor failed")
+	}
+
+	cli2, srv2 := pairFromListener(t, ln)
+	got2 := make(chan struct{}, 1)
+	reg2, err := p.Watch(cli2, func(PeerClose) {
+		select {
+		case got2 <- struct{}{}:
+		default:
+		}
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reg2.Unwatch() })
+	require.NoError(t, srv2.Close())
+	select {
+	case <-got2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch registered after rebuild did not observe the peer close")
+	}
+}
+
+func TestPollerRebuildRetriesRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode int32
+	}{
+		{name: "before ADD", mode: 3},
+		{name: "after ADD", mode: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := idlePoller(t)
+			client, peer := dialPair(t)
+			conn := &failingControlConn{Conn: client}
+			got := make(chan struct{}, 1)
+			reg := watchPeer(t, p, conn, func(PeerClose) {
+				select {
+				case got <- struct{}{}:
+				default:
+				}
+			})
+			t.Cleanup(func() { _ = reg.Unwatch() })
+			conn.mode.Store(tc.mode)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			firstWait := true
+			require.NoError(t, p.retryWait(ctx, func() error {
+				if firstWait {
+					firstWait = false
+					// Inject a wait failure without racing descriptor close and reuse.
+					return syscall.EINVAL
+				}
+				return nil
+			}))
+			require.Zero(t, conn.mode.Load(), "the transient registration failure was exercised")
+			assertOriginalWatch(t, p, reg)
+
+			var wg waitgroup.WaitGroup
+			wg.Run(func() { p.Serve(ctx) })
+			t.Cleanup(func() { cancel(); wg.Wait() })
+			require.NoError(t, peer.Close())
+			select {
+			case <-got:
+			case <-time.After(2 * time.Second):
+				t.Fatal("watch was not restored after the transient registration failure")
+			}
+		})
+	}
 }
 
 // socketFD is only used to assert actual reuse in tests. Production code must
@@ -203,7 +314,7 @@ func TestCallbackInProgressAfterFDReuse(t *testing.T) {
 
 type failingControlConn struct {
 	net.Conn
-	mode atomic.Int32 // 1: fail before callback; 2: fail after callback.
+	mode atomic.Int32 // 1/2: fail before/after callback; 3/4: fail once before/after callback.
 }
 
 func (c *failingControlConn) SyscallConn() (syscall.RawConn, error) {
@@ -218,12 +329,21 @@ type failingControlRawConn struct {
 
 func (r *failingControlRawConn) Control(f func(uintptr)) error {
 	mode := r.conn.mode.Load()
+	if mode == 3 || mode == 4 {
+		r.conn.mode.Store(0)
+	}
 	if mode == 1 {
 		return syscall.EINVAL
+	}
+	if mode == 3 {
+		return syscall.ENOMEM
 	}
 	err := r.RawConn.Control(f)
 	if mode == 2 {
 		return errors.Join(err, syscall.EINVAL)
+	}
+	if mode == 4 {
+		return errors.Join(err, syscall.ENOMEM)
 	}
 	return err
 }

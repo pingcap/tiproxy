@@ -8,9 +8,12 @@ package peeractive
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"sync/atomic"
 	"syscall"
+
+	"go.uber.org/zap"
 )
 
 // peerShutdownEvents is EPOLLRDHUP|EPOLLERR|EPOLLHUP|EPOLLET.
@@ -50,18 +53,21 @@ type Poller struct {
 	regs   map[uint64]*Registration
 	byConn map[uintptr]uint64
 	nextID atomic.Uint64
+	logger *zap.Logger
 	epfd   int
 	closed bool
 }
 
 // NewPoller creates a poller. It does not start the wait loop.
-func NewPoller() (*Poller, error) {
+// A nil logger discards wait failures.
+func NewPoller(logger *zap.Logger) (*Poller, error) {
 	fd, err := syscall.EpollCreate1(syscall.EPOLL_CLOEXEC)
 	if err != nil {
 		return nil, err
 	}
 	return &Poller{
 		epfd:   fd,
+		logger: logger,
 		regs:   make(map[uint64]*Registration),
 		byConn: make(map[uintptr]uint64),
 	}, nil
@@ -69,6 +75,7 @@ func NewPoller() (*Poller, error) {
 
 // Serve reads shutdown events until ctx is cancelled, then closes the poller.
 // Events wake the wait immediately; the timeout only bounds shutdown.
+// A wait error retries. A broken epoll descriptor is replaced first.
 func (p *Poller) Serve(ctx context.Context) {
 	if p == nil {
 		<-ctx.Done()
@@ -78,11 +85,13 @@ func (p *Poller) Serve(ctx context.Context) {
 
 	events := make([]syscall.EpollEvent, 128)
 	for ctx.Err() == nil {
-		n, err := syscall.EpollWait(p.epfd, events, 200)
+		var n int
+		err := p.retryWait(ctx, func() error {
+			var err error
+			n, err = syscall.EpollWait(p.epfd, events, 200)
+			return err
+		})
 		if err != nil {
-			if errors.Is(err, syscall.EINTR) {
-				continue
-			}
 			return
 		}
 		for i := range n {
@@ -126,6 +135,31 @@ func (p *Poller) addLocked(r *Registration) (added bool, err error) {
 		}
 	})
 	return
+}
+
+// replaceWaitFD replaces the epoll descriptor. retryWait restores its watches.
+func (p *Poller) replaceWaitFD(closeOld bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return net.ErrClosed
+	}
+	fd, err := syscall.EpollCreate1(syscall.EPOLL_CLOEXEC)
+	if err != nil {
+		return err
+	}
+	old := p.epfd
+	p.epfd = fd
+	if closeOld && old >= 0 {
+		_ = syscall.Close(old)
+	}
+	return nil
+}
+
+func (p *Poller) waitFD() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.epfd
 }
 
 func (p *Poller) deleteLocked(r *Registration) error {

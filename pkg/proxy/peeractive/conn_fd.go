@@ -6,11 +6,16 @@
 package peeractive
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"reflect"
 	"syscall"
+	"time"
+
+	"github.com/pingcap/tiproxy/lib/util/retry"
+	"go.uber.org/zap"
 )
 
 // Registration identifies one watch, even after the socket FD has been reused.
@@ -85,6 +90,69 @@ func (p *Poller) Watch(conn net.Conn, onClose func(PeerClose)) (*Registration, e
 		return nil, fmt.Errorf("register peer watch: %w", err)
 	}
 	return r, nil
+}
+
+// retryWait repeats wait until it succeeds or ctx is cancelled.
+// EINTR is immediate. A broken wait descriptor is replaced before the next try.
+// The first failure is logged, and then every 50 failures after that.
+func (p *Poller) retryWait(ctx context.Context, wait func() error) error {
+	var restorePending bool
+	return retry.RetryNotify(func() error {
+		if restorePending {
+			p.mu.Lock()
+			err := p.readdLocked()
+			p.mu.Unlock()
+			if err != nil {
+				return err
+			}
+			restorePending = false
+		}
+		err := wait()
+		for errors.Is(err, syscall.EINTR) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			err = wait()
+		}
+		// EBADF means the number is already gone. Closing it can hit a reused file.
+		if errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.EINVAL) {
+			if rebuildErr := p.replaceWaitFD(!errors.Is(err, syscall.EBADF)); rebuildErr != nil {
+				return rebuildErr
+			}
+			// A healthy replacement does not make a failed registration succeed.
+			// Restore watches before waiting again, retrying on this same descriptor.
+			restorePending = true
+		}
+		return err
+	}, ctx, 200*time.Millisecond, retry.InfiniteCnt, func(err error, _ time.Duration) {
+		if ctx.Err() != nil || p.logger == nil {
+			return
+		}
+		p.logger.Warn("peer shutdown watcher failed", zap.Error(err))
+	}, 50)
+}
+
+// readdLocked adds every registration to the current wait descriptor.
+// The caller holds p.mu. A closed socket is dropped. Any other failure stays
+// registered and is returned so retryWait keeps restoring the watches.
+func (p *Poller) readdLocked() error {
+	var restoreErr error
+	for _, r := range p.regs {
+		added, err := p.addLocked(r)
+		if err == nil || errors.Is(err, syscall.EEXIST) {
+			continue
+		}
+		if added {
+			err = errors.Join(err, p.deleteLocked(r))
+		}
+		if errors.Is(err, net.ErrClosed) {
+			r.onClose = nil
+			p.retireLocked(r)
+			continue
+		}
+		restoreErr = errors.Join(restoreErr, fmt.Errorf("restore peer watch %d: %w", r.id, err))
+	}
+	return restoreErr
 }
 
 // Unwatch disables this registration. A callback already in progress may finish.
