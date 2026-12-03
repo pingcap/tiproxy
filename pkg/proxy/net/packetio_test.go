@@ -12,29 +12,12 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/pingcap/tiproxy/lib/config"
-	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/lib/util/logger"
 	"github.com/pingcap/tiproxy/lib/util/security"
 	"github.com/pingcap/tiproxy/lib/util/waitgroup"
 	"github.com/pingcap/tiproxy/pkg/testkit"
 	"github.com/stretchr/testify/require"
 )
-
-type readDeadlineErrorConn struct {
-	net.Conn
-	err error
-}
-
-func (c *readDeadlineErrorConn) SetReadDeadline(time.Time) error {
-	return c.err
-}
-
-func requirePeerActive(t *testing.T, p *packetIO) {
-	t.Helper()
-	active, err := p.IsPeerActive()
-	require.NoError(t, err)
-	require.True(t, active)
-}
 
 func testPipeConn(t *testing.T, a func(*testing.T, *packetIO), b func(*testing.T, *packetIO), loop int) {
 	lg, _ := logger.CreateLoggerForTest(t)
@@ -188,117 +171,27 @@ func TestPacketIOClose(t *testing.T) {
 	)
 }
 
-func TestPeerActive(t *testing.T) {
+func TestPacketIOAbortTLS(t *testing.T) {
 	stls, ctls, err := security.CreateTLSConfigForTest()
 	require.NoError(t, err)
-	ch := make(chan struct{})
 	testTCPConn(t,
 		func(t *testing.T, cli *packetIO) {
-			// It's active at the beginning.
-			requirePeerActive(t, cli)
-			ch <- struct{}{} // let srv write packet
-			// ReadPacket still reads the whole data after checking.
-			ch <- struct{}{}
-			requirePeerActive(t, cli)
-			data, err := cli.ReadPacket()
-			require.NoError(t, err)
-			require.Equal(t, "123", string(data))
-			// IsPeerActive works after reading data.
-			requirePeerActive(t, cli)
-			// IsPeerActive works after writing data.
-			require.NoError(t, cli.WritePacket([]byte("456"), true))
-			requirePeerActive(t, cli)
-			// upgrade to TLS and try again
 			require.NoError(t, cli.ClientTLSHandshake(ctls))
-			requirePeerActive(t, cli)
-			data, err = cli.ReadPacket()
-			require.NoError(t, err)
-			require.Equal(t, "123", string(data))
-			requirePeerActive(t, cli)
-			require.NoError(t, cli.WritePacket([]byte("456"), true))
-			requirePeerActive(t, cli)
-			// It's not active after the peer closes.
-			ch <- struct{}{}
-			ch <- struct{}{}
-			require.Eventually(t, func() bool {
-				active, err := cli.IsPeerActive()
-				return !active && err != nil
-			}, time.Second, 10*time.Millisecond)
-		},
-		func(t *testing.T, srv *packetIO) {
-			<-ch
-			err := srv.WritePacket([]byte("123"), true)
-			require.NoError(t, err)
-			<-ch
-			data, err := srv.ReadPacket()
-			require.NoError(t, err)
-			require.Equal(t, "456", string(data))
-			// upgrade to TLS and try again
-			_, err = srv.ServerTLSHandshake(stls)
-			require.NoError(t, err)
-			err = srv.WritePacket([]byte("123"), true)
-			require.NoError(t, err)
-			data, err = srv.ReadPacket()
-			require.NoError(t, err)
-			require.Equal(t, "456", string(data))
-			<-ch
-			require.NoError(t, srv.Close())
-			<-ch
-		},
-		10,
-	)
-}
-
-func TestPeerActiveFallbackDoesNotBreakTLS(t *testing.T) {
-	stls, ctls, err := security.CreateTLSConfigForTest()
-	require.NoError(t, err)
-	probed := make(chan struct{})
-	testPipeConn(t,
-		func(t *testing.T, cli *packetIO) {
-			require.NoError(t, cli.ClientTLSHandshake(ctls))
-			requirePeerActive(t, cli)
-			close(probed)
-			data, err := cli.ReadPacket()
-			require.NoError(t, err)
-			require.Equal(t, "123", string(data))
+			require.NoError(t, cli.Abort())
+			require.NoError(t, cli.Abort())
 		},
 		func(t *testing.T, srv *packetIO) {
 			_, err := srv.ServerTLSHandshake(stls)
 			require.NoError(t, err)
-			<-probed
-			require.NoError(t, srv.WritePacket([]byte("123"), true))
+			require.NoError(t, srv.rawConn.SetReadDeadline(time.Now().Add(3*time.Second)))
+			// Read the TCP stream directly: a TLS Close would leave alert bytes here.
+			var buf [1]byte
+			n, err := srv.rawConn.Read(buf[:])
+			require.Zero(t, n, "Abort must not send a TLS close_notify")
+			require.ErrorIs(t, err, io.EOF)
 		},
 		1,
 	)
-}
-
-func TestPeerActiveLogsUnknownError(t *testing.T) {
-	cli, srv := net.Pipe()
-	unknownErr := errors.New("unknown peer state")
-	lg, text := logger.CreateLoggerForTest(t)
-	p := NewPacketIO(&readDeadlineErrorConn{Conn: cli, err: unknownErr}, lg, DefaultConnBufferSize)
-
-	active, err := p.IsPeerActive()
-	require.True(t, active)
-	require.Error(t, err)
-	require.Contains(t, text.String(), "failed to determine whether the peer is active")
-	require.Contains(t, text.String(), unknownErr.Error())
-	require.NoError(t, p.Close())
-	require.NoError(t, srv.Close())
-}
-
-func TestPeerActiveLogsInactiveError(t *testing.T) {
-	cli, srv := net.Pipe()
-	lg, text := logger.CreateLoggerForTest(t)
-	p := NewPacketIO(cli, lg, DefaultConnBufferSize)
-	require.NoError(t, srv.Close())
-	require.Eventually(t, func() bool {
-		active, err := p.IsPeerActive()
-		return !active && err != nil
-	}, time.Second, 10*time.Millisecond)
-	require.Contains(t, text.String(), "peer connection is inactive")
-	require.Contains(t, text.String(), io.ErrClosedPipe.Error())
-	require.NoError(t, p.Close())
 }
 
 func TestKeepAlive(t *testing.T) {
@@ -372,7 +265,6 @@ func TestProxyTLSCompress(t *testing.T) {
 		require.NoError(t, p.WritePacket(data, true))
 		ch <- data
 		require.Greater(t, p.OutBytes(), outBytes)
-		requirePeerActive(t, p)
 		require.NotEmpty(t, p.RemoteAddr().String())
 	}
 	read := func(p *packetIO) {
@@ -382,7 +274,6 @@ func TestProxyTLSCompress(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, data, pkt)
 		require.Greater(t, p.InBytes(), inBytes)
-		requirePeerActive(t, p)
 		require.NotEmpty(t, p.RemoteAddr().String())
 	}
 	for _, enableCompress := range []bool{true, false} {

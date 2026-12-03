@@ -80,7 +80,6 @@ type packetReadWriter interface {
 	TLSConnectionState() tls.ConnectionState
 	InBytes() uint64
 	OutBytes() uint64
-	IsPeerActive() (bool, error)
 	SetSequence(uint8)
 	Sequence() uint8
 	// ResetSequence is called before executing a command.
@@ -163,13 +162,6 @@ func (brw *basicReadWriter) TLSConnectionState() tls.ConnectionState {
 	return tls.ConnectionState{}
 }
 
-// IsPeerActive checks if the peer connection is still active.
-// If the backend disconnects, the client should also be disconnected (required by serverless).
-// We have no other way than reading from the connection.
-func (brw *basicReadWriter) IsPeerActive() (bool, error) {
-	return peeractive.IsPeerActive(brw.Conn, brw)
-}
-
 // ReadFull is used to replace io.ReadFull to erase boundary check, function calls and interface conversion.
 // It is a hot path when many rows are returned.
 func ReadFull(prw packetReadWriter, b []byte) error {
@@ -212,9 +204,18 @@ type PacketIO interface {
 	InPackets() uint64
 	OutPackets() uint64
 	Flush() error
-	IsPeerActive() (bool, error)
 	SetKeepalive(cfg config.KeepAlive) error
 	LastKeepAlive() config.KeepAlive
+	// WatchPeerDisconnect registers onClose unless watching has already been stopped.
+	// poller is the server watcher carried by BackendConnManager. A nil poller does nothing.
+	// onClose receives the platform notification. Linux supplies the epoll event mask.
+	// kqueue also supplies the socket error when the kernel puts one in the event.
+	// It is safe to call concurrently with UnwatchPeerDisconnect, Abort, or Close.
+	WatchPeerDisconnect(poller *peeractive.Poller, onClose func(peeractive.PeerClose))
+	// UnwatchPeerDisconnect removes the watch and prevents any later registration.
+	UnwatchPeerDisconnect()
+	// Abort closes the raw TCP connection without sending a TLS close_notify.
+	Abort() error
 	GracefulClose() error
 	Close() error
 
@@ -238,6 +239,13 @@ type packetIO struct {
 	// The shared backend monitor may set keepalive without processLock.
 	keepAliveMu   sync.Mutex
 	lastKeepAlive config.KeepAlive
+	// peerWatch serializes registration/removal with closing the raw connection.
+	// Once stopped, no watch may register a socket being closed.
+	peerWatch struct {
+		sync.Mutex
+		stopped      bool
+		registration *peeractive.Registration
+	}
 	// TLS allocates another buffered layer after the handshake. Keep the
 	// normalized base connection buffer size here so the TLS layer can scale
 	// from the caller's setting instead of falling back to unrelated constants.
@@ -526,18 +534,6 @@ func (p *packetIO) Flush() error {
 	return nil
 }
 
-func (p *packetIO) IsPeerActive() (bool, error) {
-	active, err := p.readWriter.IsPeerActive()
-	if err != nil && p.logger != nil {
-		msg := "failed to determine whether the peer is active"
-		if !active {
-			msg = "peer connection is inactive"
-		}
-		p.logger.Info(msg, zap.Error(err))
-	}
-	return active, err
-}
-
 func (p *packetIO) SetKeepalive(cfg config.KeepAlive) error {
 	p.keepAliveMu.Lock()
 	defer p.keepAliveMu.Unlock()
@@ -564,7 +560,50 @@ func (p *packetIO) GracefulClose() error {
 	return nil
 }
 
+func (p *packetIO) WatchPeerDisconnect(poller *peeractive.Poller, onClose func(peeractive.PeerClose)) {
+	p.peerWatch.Lock()
+	defer p.peerWatch.Unlock()
+	if p.peerWatch.stopped || poller == nil {
+		return
+	}
+	if err := p.peerWatch.registration.Unwatch(); err != nil {
+		if p.logger != nil {
+			p.logger.Warn("remove previous peer watch failed", zap.Error(err), zap.Stringer("peer", p.rawConn.RemoteAddr()))
+		}
+		return
+	}
+	registration, err := poller.Watch(p.rawConn, onClose)
+	p.peerWatch.registration = registration
+	if err != nil && p.logger != nil {
+		p.logger.Warn("register peer watch failed", zap.Error(err), zap.Stringer("peer", p.rawConn.RemoteAddr()))
+	}
+}
+
+func (p *packetIO) UnwatchPeerDisconnect() {
+	p.peerWatch.Lock()
+	defer p.peerWatch.Unlock()
+	// A poller lock alone cannot prevent a watch from starting between Unwatch
+	// and the raw Close. Keep registration disabled after releasing this lock.
+	p.peerWatch.stopped = true
+	if err := p.peerWatch.registration.Unwatch(); err != nil && !errors.Is(err, net.ErrClosed) && p.logger != nil {
+		p.logger.Warn("remove peer watch failed", zap.Error(err), zap.Stringer("peer", p.rawConn.RemoteAddr()))
+	}
+}
+
+// Abort closes the raw TCP connection without sending a TLS close_notify.
+// TiDB treats unread alert bytes as a live peer, so an alert would not stop a running statement.
+func (p *packetIO) Abort() error {
+	// Delete the watch while RawConn.Control can still reference this socket.
+	p.UnwatchPeerDisconnect()
+	if err := p.rawConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	return nil
+}
+
 func (p *packetIO) Close() error {
+	// Delete the watch before closing; a cached numeric FD could be reused.
+	p.UnwatchPeerDisconnect()
 	var errs []error
 	/*
 		TODO: flush when we want to smoothly exit

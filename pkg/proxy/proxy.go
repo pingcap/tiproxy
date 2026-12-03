@@ -20,6 +20,7 @@ import (
 	"github.com/pingcap/tiproxy/pkg/proxy/client"
 	"github.com/pingcap/tiproxy/pkg/proxy/keepalive"
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
+	"github.com/pingcap/tiproxy/pkg/proxy/peeractive"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/capture"
 	"github.com/pingcap/tiproxy/pkg/util/waitgroup"
 	"go.uber.org/zap"
@@ -48,6 +49,7 @@ type SQLServer struct {
 	connMemory connMemory
 	health     connAcceptor
 	hsHandler  backend.HandshakeHandler
+	peerPoller *peeractive.Poller
 	cpt        capture.Capture
 	wg         waitgroup.WaitGroup
 	cancelFunc context.CancelFunc
@@ -172,6 +174,18 @@ func (s *SQLServer) Run(ctx context.Context, cfgch <-chan *config.Config) {
 	// Create another context because it still needs to run after graceful shutdown.
 	ctx, s.cancelFunc = context.WithCancel(context.Background())
 
+	// Create the watcher before accepting so the first connection cannot race a nil watcher.
+	poller, err := peeractive.NewPoller(s.logger)
+	if err != nil {
+		s.logger.Warn("peer shutdown watcher is disabled", zap.Error(err))
+	}
+	s.peerPoller = poller
+	if poller != nil {
+		s.wg.RunWithRecover(func() {
+			poller.Serve(ctx)
+		}, nil, s.logger)
+	}
+
 	s.wg.RunWithRecover(func() {
 		s.monitorBackendConnections(ctx)
 	}, nil, s.logger)
@@ -250,6 +264,13 @@ func (s *SQLServer) onConn(ctx context.Context, conn net.Conn, addr string) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
+		// Serialize admission with Close's snapshot: it either interrupts this
+		// connection or cancellation prevents the connection from being added.
+		if ctx.Err() != nil {
+			s.logger.Debug("reject connection during shutdown", zap.Error(conn.Close()))
+			return false, nil, 0, nil
+		}
+
 		conns := uint64(len(s.mu.clients))
 		maxConns := s.mu.maxConnections
 		// 'maxConns == 0' => unlimited connections
@@ -269,6 +290,7 @@ func (s *SQLServer) onConn(ctx context.Context, conn net.Conn, addr string) {
 				HealthyKeepAlive:   s.mu.healthyKeepAlive,
 				UnhealthyKeepAlive: s.mu.unhealthyKeepAlive,
 				ConnBufferSize:     s.mu.connBufferSize,
+				PeerPoller:         s.peerPoller,
 				ShuttingDown:       s.shuttingDown.Load,
 			})
 		s.mu.clients[connID] = clientConn
@@ -381,13 +403,18 @@ func (s *SQLServer) Close() error {
 	}
 
 	s.mu.RLock()
-	s.logger.Info("force closing connections", zap.Int("conn_count", len(s.mu.clients)))
+	clients := make([]*client.ClientConnection, 0, len(s.mu.clients))
 	for _, conn := range s.mu.clients {
-		if err := conn.Close(); err != nil {
-			s.logger.Warn("close connection error", zap.Error(err))
-		}
+		clients = append(clients, conn)
 	}
 	s.mu.RUnlock()
+
+	s.logger.Info("force closing connections", zap.Int("conn_count", len(clients)))
+	for _, conn := range clients {
+		// Interrupt I/O only. onConn releases PacketIO buffers after Run exits;
+		// reclaiming them here would race with an in-flight read or write.
+		conn.ForceClose()
+	}
 
 	s.wg.Wait()
 	return nil
