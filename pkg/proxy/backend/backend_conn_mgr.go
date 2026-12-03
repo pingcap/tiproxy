@@ -1155,6 +1155,13 @@ func (mgr *BackendConnManager) onClientDisconnect(cause peeractive.PeerClose) {
 	// publishBackend either sees shutdown or publishes the socket we abort.
 	mgr.markClosing()
 	mgr.abortBackend()
+	// FIN does not interrupt writes to the client. ForceClose now skips this
+	// session, so wake any blocked write without releasing its buffers.
+	if clientIO := mgr.loadClientIO(); clientIO != nil {
+		if err := clientIO.GracefulClose(); err != nil && !pnet.IsDisconnectError(err) {
+			mgr.logger().Warn("interrupt client IO after disconnect failed", zap.Error(err))
+		}
+	}
 }
 
 func (mgr *BackendConnManager) onBackendDisconnect(io pnet.PacketIO, cause peeractive.PeerClose) {
