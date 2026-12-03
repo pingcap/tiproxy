@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tiproxy/pkg/balance/router"
 	"github.com/pingcap/tiproxy/pkg/metrics"
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
+	"github.com/pingcap/tiproxy/pkg/proxy/peeractive"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/capture"
 	"github.com/pingcap/tiproxy/pkg/util/waitgroup"
 	"github.com/siddontang/go/hack"
@@ -43,11 +44,7 @@ const (
 	DialTimeout = 1 * time.Second
 	// ConnectTimeout is the timeout for choosing and connecting to an available backend.
 	ConnectTimeout = 15 * time.Second
-	// CheckBackendInterval is the interval for checking if the backend is still connected.
-	CheckBackendInterval = time.Minute
-	// UnhealthyCheckBackendInterval is the peer-check interval while the backend is unhealthy.
-	UnhealthyCheckBackendInterval = 10 * time.Second
-	// TickerInterval is the interval for applying backend health policy and checking backend connections.
+	// TickerInterval is the interval for applying the backend keepalive policy.
 	TickerInterval = 5 * time.Second
 	// streamingForwardThreshold is the threshold for streaming forward.
 	streamingForwardThreshold = pnet.MaxPayloadLen
@@ -96,24 +93,18 @@ type BCConfig struct {
 	UnhealthyKeepAlive  config.KeepAlive
 	FromPublicEndpoints func(addr net.Addr) bool
 	DialContext         func(ctx context.Context, backend router.BackendInst, addr string) (net.Conn, error)
+	// PeerPoller watches established client and backend sockets. Nil disables watching.
+	PeerPoller *peeractive.Poller
 	// ShuttingDown reports whether TiProxy is in graceful shutdown. It may be nil, e.g. for replaying traffic.
-	ShuttingDown                  func() bool
-	CheckBackendInterval          time.Duration
-	UnhealthyCheckBackendInterval time.Duration
-	DialTimeout                   time.Duration
-	ConnectTimeout                time.Duration
-	ConnBufferSize                int
-	ProxyProtocol                 bool
-	RequireBackendTLS             bool
+	ShuttingDown      func() bool
+	DialTimeout       time.Duration
+	ConnectTimeout    time.Duration
+	ConnBufferSize    int
+	ProxyProtocol     bool
+	RequireBackendTLS bool
 }
 
 func (cfg *BCConfig) check() {
-	if cfg.CheckBackendInterval == time.Duration(0) {
-		cfg.CheckBackendInterval = CheckBackendInterval
-	}
-	if cfg.UnhealthyCheckBackendInterval == time.Duration(0) {
-		cfg.UnhealthyCheckBackendInterval = UnhealthyCheckBackendInterval
-	}
 	if cfg.DialTimeout == time.Duration(0) {
 		cfg.DialTimeout = DialTimeout
 	}
@@ -162,6 +153,16 @@ type BackendConnManager struct {
 	// readingCmd protects packet reads after Peek succeeds and before processLock
 	// is held. It does not synchronize Peek itself with graceful close.
 	readingCmd atomic.Bool
+	// peer orders publication of a backend with the shutdown decision.
+	// The watcher locks it. Do not hold it across dials or command I/O, and do not
+	// take processLock while holding it.
+	// inCommand stays true after COM_QUIT until teardown. pendingClose records a
+	// backend shutdown and is cleared when a new backend is published.
+	peer struct {
+		sync.Mutex
+		inCommand    bool
+		pendingClose *peeractive.PeerClose
+	}
 	// The time when the connection was created.
 	createTime time.Time
 	// The last time when the backend is active.
@@ -267,6 +268,12 @@ func (mgr *BackendConnManager) Connect(ctx context.Context, clientIO pnet.Packet
 	if mgr.cpt != nil && !reflect.ValueOf(mgr.cpt).IsNil() {
 		mgr.cpt.InitConn(endTime, mgr.connectionID, mgr.authenticator.dbname)
 	}
+	// Handshake reads already observe a backend FIN. Watch only the established sockets,
+	// so that FIN cannot drop an error packet still buffered for the client.
+	mgr.watchBackend(snap.io)
+	if clientIO != nil {
+		clientIO.WatchPeerDisconnect(mgr.config.PeerPoller, mgr.onClientDisconnect)
+	}
 	mgr.wg.RunWithRecover(func() {
 		mgr.processSignals(childCtx)
 	}, func(_ any) {
@@ -366,6 +373,7 @@ func (mgr *BackendConnManager) getBackendIO(ctx context.Context, cctx ConnContex
 			// Usually certs are signed with domain instead of IP addrs
 			// And `RemoteAddr()` will return IP addr
 			backendIO := pnet.PacketIO(pnet.NewPacketIO(cn, mgr.logger, mgr.config.ConnBufferSize, pnet.WithRemoteAddr(addr, cn.RemoteAddr()), pnet.WithWrapError(ErrBackendConn)))
+			// Publish before authentication so shutdown can interrupt the handshake.
 			mgr.publishBackend(backendIO, backend)
 			// ForceClose during dial wakes the new socket inside publishBackend.
 			// Fail the attempt so the handshake does not continue on it.
@@ -498,6 +506,11 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 		err = mgr.writeShutdownErr()
 		return
 	}
+	// Let the command drain the backend response before applying a backend shutdown.
+	mgr.peer.Lock()
+	mgr.peer.inCommand = true
+	mgr.peer.Unlock()
+	defer mgr.finishCommand(cmd, &err)
 	waitingRedirect := mgr.redirectInfo.Load() != nil
 	var holdRequest bool
 	snap := mgr.backendSnap.Load()
@@ -505,6 +518,13 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 	if cmd == pnet.ComStmtPrepare {
 		mgr.cmdProcessor.prepareEndHook = func(id uint32) {
 			stmtID = id
+		}
+	}
+	// The backend closes after COM_QUIT. Drop the watch before the write so that
+	// close is not reported as a backend failure.
+	if cmd == pnet.ComQuit {
+		if backendIO != nil {
+			backendIO.UnwatchPeerDisconnect()
 		}
 	}
 	holdRequest, err = mgr.cmdProcessor.executeCmd(request, clientIO, backendIO, waitingRedirect, streamingForward)
@@ -551,7 +571,11 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 		}
 	}
 	// Execute the held request no matter redirection succeeds or not.
-	if holdRequest && mgr.closeStatus.Load() < statusNotifyClose {
+	if holdRequest {
+		if mgr.closeStatus.Load() >= statusNotifyClose {
+			err = ErrClosing
+			return
+		}
 		snap = mgr.backendSnap.Load()
 		backendIO = snap.io
 		_, err = mgr.cmdProcessor.executeCmd(request, clientIO, backendIO, false, streamingForward)
@@ -765,10 +789,13 @@ func (mgr *BackendConnManager) tryRedirect(ctx context.Context) {
 	mgr.updateTraffic(backendIO, snap.backend)
 	mgr.inBytes, mgr.inPackets, mgr.outBytes, mgr.outPackets = 0, 0, 0, 0
 	mgr.updateTraffic(newBackendIO, *backendInst)
+	// Publish and watch the new socket before closing the old one. The old close
+	// is local, and the callback ignores a socket that is no longer published.
+	mgr.publishBackend(newBackendIO, *backendInst)
+	mgr.watchBackend(newBackendIO)
 	if ignoredErr := backendIO.Close(); ignoredErr != nil && !pnet.IsDisconnectError(ignoredErr) {
 		mgr.logger.Error("close previous backend connection failed", zap.Error(ignoredErr))
 	}
-	mgr.publishBackend(newBackendIO, *backendInst)
 	mgr.applyHealthPolicy()
 	mgr.handshakeHandler.OnHandshake(mgr, mgr.ServerAddr(), nil, SrcNone)
 }
@@ -801,17 +828,24 @@ func (mgr *BackendConnManager) Redirect(backendInst router.BackendInst) bool {
 	return true
 }
 
-// ForceClose interrupts both peers without waiting for SQL execution or a transaction.
-// It is used for memory pressure and backend failover timeouts.
-func (mgr *BackendConnManager) ForceClose() bool {
+// markClosing reports whether this call moved the session into statusClosing.
+func (mgr *BackendConnManager) markClosing() bool {
 	for {
 		status := mgr.closeStatus.Load()
 		if status >= statusClosing {
 			return false
 		}
 		if mgr.closeStatus.CompareAndSwap(status, statusClosing) {
-			break
+			return true
 		}
+	}
+}
+
+// ForceClose interrupts both peers without waiting for SQL execution or a transaction.
+// It is used for memory pressure and backend failover timeouts.
+func (mgr *BackendConnManager) ForceClose() bool {
+	if !mgr.markClosing() {
+		return false
 	}
 	mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(SrcProxyQuit))
 	if clientIO := mgr.loadClientIO(); clientIO != nil {
@@ -889,55 +923,10 @@ func (mgr *BackendConnManager) tryGracefulClose(ctx context.Context) {
 	mgr.closeStatus.CompareAndSwap(statusNotifyClose, statusClosing)
 }
 
-func (mgr *BackendConnManager) checkBackendActive() {
-	// Skip this round when a command or migration holds the lock. The probe reads the
-	// backend connection, so it must not overlap ExecuteCmd. applyHealthPolicy already
-	// ran and does not take this lock.
-	if !mgr.processLock.TryLock() {
-		return
-	}
-	defer mgr.processLock.Unlock()
-
-	if mgr.closeStatus.Load() >= statusNotifyClose {
-		return
-	}
-	snap := mgr.backendSnap.Load()
-	if snap == nil || snap.backend == nil || snap.io == nil {
-		return
-	}
-	now := time.Now()
-	interval := mgr.config.CheckBackendInterval
-	if !snap.backend.Healthy() {
-		interval = mgr.config.UnhealthyCheckBackendInterval
-	}
-	if mgr.lastActiveTime.Add(interval).After(now) {
-		return
-	}
-	backendIO := snap.io
-	active, err := backendIO.IsPeerActive()
-	if !active {
-		mgr.logger.Info("backend connection is closed, close client connection",
-			zap.Stringer("backend_addr", backendIO.RemoteAddr()),
-			zap.Bool("backend_healthy", snap.backend.Healthy()),
-			zap.Error(err))
-		// A deadline from ForceClose must not replace SrcProxyQuit.
-		mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(SrcBackendNetwork))
-		if clientIO := mgr.loadClientIO(); clientIO != nil {
-			if err := clientIO.GracefulClose(); err != nil {
-				mgr.logger.Warn("graceful close client IO error", zap.Error(err))
-			}
-		}
-		mgr.closeStatus.CompareAndSwap(statusActive, statusClosing)
-	} else {
-		mgr.lastActiveTime = now
-	}
-}
-
-// CheckBackend applies the current health policy and probes an idle backend connection when due.
-// It never waits for SQL execution or migration to release processLock.
+// CheckBackend applies the current backend keepalive policy.
+// It does not read the backend socket and does not wait for processLock.
 func (mgr *BackendConnManager) CheckBackend() {
 	mgr.applyHealthPolicy()
-	mgr.checkBackendActive()
 }
 
 func (mgr *BackendConnManager) ClientAddr() string {
@@ -1057,7 +1046,10 @@ func (mgr *BackendConnManager) Close() error {
 // publishBackend replaces the current connection and backend together.
 // NOTE: processLock should be held before calling this function.
 func (mgr *BackendConnManager) publishBackend(io pnet.PacketIO, backend router.BackendInst) {
+	mgr.peer.Lock()
 	mgr.backendSnap.Store(&backendSnap{io: io, backend: backend})
+	mgr.peer.pendingClose = nil
+	mgr.peer.Unlock()
 	// ForceClose may have run while dialing, before this socket was published.
 	// Store before checking closeStatus so either this path or ForceClose wakes it.
 	if mgr.closeStatus.Load() >= statusClosing {
@@ -1065,6 +1057,14 @@ func (mgr *BackendConnManager) publishBackend(io pnet.PacketIO, backend router.B
 			mgr.logger.Warn("force close newly connected backend IO error", zap.Error(err))
 		}
 	}
+}
+
+// watchBackend starts watching only after authentication and session restoration finish.
+func (mgr *BackendConnManager) watchBackend(io pnet.PacketIO) {
+	if io == nil || mgr.config.PeerPoller == nil || mgr.closeStatus.Load() >= statusClosing {
+		return
+	}
+	io.WatchPeerDisconnect(mgr.config.PeerPoller, func(cause peeractive.PeerClose) { mgr.onBackendDisconnect(io, cause) })
 }
 
 // loadClientIO returns the client PacketIO published by Connect.
@@ -1134,4 +1134,99 @@ func (mgr *BackendConnManager) ConnInfo() []zap.Field {
 		zap.Time("create_time", mgr.createTime),
 		zap.Time("last_active_time", mgr.lastActiveTime))
 	return fields
+}
+
+func (mgr *BackendConnManager) onClientDisconnect(cause peeractive.PeerClose) {
+	// Record the source before aborting. The backend close reaches the same
+	// watcher, so the source distinguishes it from a backend failure.
+	if mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(SrcClientNetwork)) {
+		mgr.logger.Info("client connection is closed, close backend connection",
+			zap.String("backend_addr", mgr.ServerAddr()),
+			zap.Stringer("peer_close", cause))
+	}
+	// Publish shutdown before loading the backend to abort. A concurrent
+	// publishBackend either sees shutdown or publishes the socket we abort.
+	mgr.markClosing()
+	mgr.abortBackend()
+}
+
+func (mgr *BackendConnManager) onBackendDisconnect(io pnet.PacketIO, cause peeractive.PeerClose) {
+	// Hold peer across the close. publishBackend changes the socket under the same
+	// lock, so a shutdown of the previous socket cannot close the migrated session.
+	// Do not take processLock here: the watcher is shared by every session.
+	mgr.peer.Lock()
+	defer mgr.peer.Unlock()
+	snap := mgr.backendSnap.Load()
+	if snap == nil || snap.io != io {
+		return
+	}
+	mgr.peer.pendingClose = &cause
+	// TiDB may send an OK for COMMIT during graceful shutdown, or an ERR during
+	// panic recovery, before closing the connection. The watcher may observe FIN
+	// before the response is forwarded, so defer closing the client to finishCommand.
+	// A client shutdown aborts the backend and is recorded in quitSource; closing the
+	// client here would turn that read into a proxy shutdown.
+	if mgr.peer.inCommand || mgr.quitSource.Load() == int32(SrcClientNetwork) {
+		return
+	}
+	mgr.closeClientFromBackend(cause)
+}
+
+// finishCommand runs before processLock is released. A backend shutdown during the
+// command is applied here, after the response has been forwarded.
+func (mgr *BackendConnManager) finishCommand(cmd pnet.Command, err *error) {
+	if cmd == pnet.ComQuit {
+		// Unwatch cannot stop a callback already in progress. Keep inCommand set
+		// until teardown so a late backend close is still treated as expected.
+		return
+	}
+	mgr.peer.Lock()
+	mgr.peer.inCommand = false
+	cause := mgr.peer.pendingClose
+	mgr.peer.Unlock()
+	if cause == nil {
+		return
+	}
+	mgr.closeClientFromBackend(*cause)
+	// A MySQL error leaves the session open. The backend TCP connection will not.
+	// Keep a client disconnect that already explains the failure.
+	if *err == nil || pnet.IsMySQLError(*err) {
+		*err = ErrClosing
+	}
+}
+
+func (mgr *BackendConnManager) closeClientFromBackend(cause peeractive.PeerClose) {
+	// A backend shutdown also ends any graceful wait for the transaction to finish.
+	if !mgr.markClosing() {
+		return
+	}
+	mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(SrcBackendNetwork))
+	addr := ""
+	healthy := true
+	if snap := mgr.backendSnap.Load(); snap != nil {
+		if snap.io != nil && snap.io.RemoteAddr() != nil {
+			addr = snap.io.RemoteAddr().String()
+		}
+		if snap.backend != nil {
+			healthy = snap.backend.Healthy()
+		}
+	}
+	mgr.logger.Info("backend connection is closed, close client connection",
+		zap.String("backend_addr", addr), zap.Bool("backend_healthy", healthy),
+		zap.Stringer("peer_close", cause))
+	if clientIO := mgr.loadClientIO(); clientIO != nil {
+		if err := clientIO.GracefulClose(); err != nil && !pnet.IsDisconnectError(err) {
+			mgr.logger.Warn("graceful close client IO error", zap.Error(err))
+		}
+	}
+}
+
+func (mgr *BackendConnManager) abortBackend() {
+	snap := mgr.backendSnap.Load()
+	if snap == nil || snap.io == nil {
+		return
+	}
+	if err := snap.io.Abort(); err != nil && !errors.Is(err, net.ErrClosed) && !pnet.IsDisconnectError(err) {
+		mgr.logger.Warn("abort backend connection failed", zap.Error(err))
+	}
 }

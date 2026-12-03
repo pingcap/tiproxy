@@ -116,11 +116,12 @@ func (cc *ClientConnection) InTxn() bool {
 	return cc.connMgr.InTxn()
 }
 
-// CheckBackend applies backend health policy and probes an idle backend connection when due.
+// CheckBackend applies the current backend keepalive policy.
 func (cc *ClientConnection) CheckBackend() {
 	cc.connMgr.CheckBackend()
 }
 
+// Close releases resources after Run has stopped. Use ForceClose to interrupt a running connection.
 func (cc *ClientConnection) Close() error {
 	return errors.Collect(ErrCloseConn, cc.pkt.Close(), cc.connMgr.Close())
 }
