@@ -15,7 +15,7 @@ import (
 )
 
 func TestPeerShutdownWatch(t *testing.T) {
-	p, err := NewPoller()
+	p, err := NewPoller(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

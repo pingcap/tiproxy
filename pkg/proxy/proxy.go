@@ -198,7 +198,7 @@ func (s *SQLServer) Run(ctx context.Context, cfgch <-chan *config.Config) {
 	ctx, s.cancelFunc = context.WithCancel(context.Background())
 
 	// Create the watcher before accepting so the first connection cannot race a nil watcher.
-	poller, err := peeractive.NewPoller()
+	poller, err := peeractive.NewPoller(s.logger)
 	if err != nil {
 		s.logger.Warn("peer shutdown watcher is disabled", zap.Error(err))
 	}
