@@ -6,6 +6,7 @@
 package peeractive
 
 import (
+	"context"
 	"errors"
 	"syscall"
 	"testing"
@@ -13,6 +14,22 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestKqueueInvalidArgumentKeepsDescriptor(t *testing.T) {
+	p := idlePoller(t)
+	oldFD := p.waitFD()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	first := true
+	require.NoError(t, p.retryWait(ctx, func() error {
+		if first {
+			first = false
+			return syscall.EINVAL
+		}
+		return nil
+	}))
+	require.Equal(t, oldFD, p.waitFD())
+}
 
 func assertOriginalWatch(t *testing.T, p *Poller, r *Registration) {
 	t.Helper()
