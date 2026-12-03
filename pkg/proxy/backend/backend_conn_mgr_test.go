@@ -1647,15 +1647,31 @@ func TestWatchPacketIOConcurrentClose(t *testing.T) {
 	}
 }
 
+type syscallCountConn struct {
+	net.Conn
+	calls atomic.Int32
+}
+
+func (c *syscallCountConn) SyscallConn() (syscall.RawConn, error) {
+	c.calls.Add(1)
+	return c.Conn.(syscall.Conn).SyscallConn()
+}
+
 func TestWatchPacketIOAfterUnwatch(t *testing.T) {
 	poller := startPeerShutdownWatcher(t)
 	closed, readDone := make(chan struct{}), make(chan struct{})
 	testkit.TestTCPConn(t, func(t *testing.T, conn net.Conn) {
-		packetIO := pnet.NewPacketIO(conn, zap.NewNop(), 0)
-		defer func() { require.NoError(t, packetIO.Close()) }()
-		packetIO.UnwatchPeerDisconnect()
-		packetIO.WatchPeerDisconnect(poller, func(peeractive.PeerClose) {})
-		require.NoError(t, conn.Close())
+		wrapped := &syscallCountConn{Conn: conn}
+		stopped := pnet.NewPacketIO(wrapped, zap.NewNop(), 0)
+		stopped.UnwatchPeerDisconnect()
+		stopped.WatchPeerDisconnect(poller, func(peeractive.PeerClose) {})
+		require.Zero(t, wrapped.calls.Load(), "a stopped PacketIO must not register a watch")
+
+		fresh := pnet.NewPacketIO(wrapped, zap.NewNop(), 0)
+		fresh.WatchPeerDisconnect(poller, func(peeractive.PeerClose) {})
+		require.NotZero(t, wrapped.calls.Load(), "watch registration calls SyscallConn")
+		require.NoError(t, fresh.Close())
+		require.NoError(t, stopped.Close())
 		close(closed)
 		<-readDone
 	}, func(t *testing.T, conn net.Conn) {

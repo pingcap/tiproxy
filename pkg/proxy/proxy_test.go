@@ -450,8 +450,9 @@ func TestCloseWaitsForConnectionRead(t *testing.T) {
 	require.NoError(t, closeErr)
 	require.False(t, paused.closedWhileRead.Load())
 	server.mu.RLock()
-	require.Empty(t, server.mu.clients)
+	clients := len(server.mu.clients)
 	server.mu.RUnlock()
+	require.Zero(t, clients)
 }
 
 func TestOnConnAfterShutdown(t *testing.T) {

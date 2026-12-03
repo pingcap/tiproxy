@@ -143,7 +143,9 @@ type BackendConnManager struct {
 	cmdProcessor   *CmdProcessor
 	eventReceiver  atomic.Pointer[router.ConnEventReceiver]
 	config         *BCConfig
-	logger         *zap.Logger
+	// lg is published atomically. Disconnect callbacks and the backend monitor read it
+	// without processLock; UpdateLogger only replaces the pointer. zap loggers are immutable.
+	lg atomic.Pointer[zap.Logger]
 	// Redirect() sets it without lock. It will be set to nil after migration.
 	redirectInfo atomic.Pointer[router.BackendInst]
 	// redirectResCh is used to notify the event receiver asynchronously.
@@ -194,7 +196,6 @@ func NewBackendConnManager(logger *zap.Logger, handshakeHandler HandshakeHandler
 	config *BCConfig, meter Meter) *BackendConnManager {
 	config.check()
 	mgr := &BackendConnManager{
-		logger:           logger,
 		config:           config,
 		connectionID:     connectionID,
 		cmdProcessor:     NewCmdProcessor(logger.Named("cp")),
@@ -206,6 +207,7 @@ func NewBackendConnManager(logger *zap.Logger, handshakeHandler HandshakeHandler
 		cpt:            cpt,
 		meter:          meter,
 	}
+	mgr.lg.Store(logger)
 	mgr.ctxmap.m = make(map[any]any)
 	mgr.SetValue(ConnContextKeyConnID, connectionID)
 	return mgr
@@ -234,19 +236,19 @@ func (mgr *BackendConnManager) Connect(ctx context.Context, clientIO pnet.Packet
 	var err error
 	if len(username) == 0 {
 		// real client
-		err = mgr.authenticator.handshakeFirstTime(ctx, mgr.logger.Named("authenticator"), mgr, clientIO, mgr.handshakeHandler, mgr.getBackendIO, frontendTLSConfig, backendTLSConfig)
+		err = mgr.authenticator.handshakeFirstTime(ctx, mgr.logger().Named("authenticator"), mgr, clientIO, mgr.handshakeHandler, mgr.getBackendIO, frontendTLSConfig, backendTLSConfig)
 	} else {
 		// fake client, used for replaying traffic
-		err = mgr.authenticator.handshakeWithBackend(ctx, mgr.logger.Named("authenticator"), mgr, mgr.handshakeHandler, username, password, dbName, mgr.getBackendIO, backendTLSConfig)
+		err = mgr.authenticator.handshakeWithBackend(ctx, mgr.logger().Named("authenticator"), mgr, mgr.handshakeHandler, username, password, dbName, mgr.getBackendIO, backendTLSConfig)
 	}
-	mgr.logger = mgr.logger.With(zap.Stringer("client_addr", clientIO.RemoteAddr()), zap.Stringer("proxy_addr", clientIO.ProxyAddr()))
+	mgr.lg.Store(mgr.logger().With(zap.Stringer("client_addr", clientIO.RemoteAddr()), zap.Stringer("proxy_addr", clientIO.ProxyAddr())))
 	if err != nil {
 		src := Error2Source(err)
 		mgr.handshakeHandler.OnHandshake(mgr, mgr.ServerAddr(), err, src)
 		// For some errors, convert them to MySQL errors and send them to the client.
 		if clientErr := ErrToClient(err); clientErr != nil {
 			if writeErr := clientIO.WritePacket(pnet.MakeUserError(clientErr), true); writeErr != nil {
-				mgr.logger.Warn("writing error to client failed", zap.NamedError("mysql_err", clientErr), zap.NamedError("write_err", writeErr))
+				mgr.logger().Warn("writing error to client failed", zap.NamedError("mysql_err", clientErr), zap.NamedError("write_err", writeErr))
 			}
 		}
 		mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(src))
@@ -280,7 +282,7 @@ func (mgr *BackendConnManager) Connect(ctx context.Context, clientIO pnet.Packet
 		// If we do not clean up, the router may retain the connection forever and the TiDB won't be released in the
 		// Serverless Tier.
 		_ = mgr.Close()
-	}, mgr.logger)
+	}, mgr.logger())
 	return nil
 }
 
@@ -307,7 +309,7 @@ func (mgr *BackendConnManager) abandonRoutedBackend() {
 		return
 	}
 	if err := receiver.OnConnClosed(snap.backend.ID(), mgr); err != nil {
-		mgr.logger.Warn("abandon routed backend failed", zap.String("backend_id", snap.backend.ID()),
+		mgr.logger().Warn("abandon routed backend failed", zap.String("backend_id", snap.backend.ID()),
 			zap.String("backend_addr", snap.backend.Addr()), zap.NamedError("notify_err", err))
 	}
 	// Clear the receiver so that Close() won't clean up again.
@@ -333,7 +335,7 @@ func (mgr *BackendConnManager) getBackendIO(ctx context.Context, cctx ConnContex
 	if addr, ok := cctx.Value(ConnContextKeyConnAddr).(string); ok {
 		_, port, splitErr := net.SplitHostPort(addr)
 		if splitErr != nil {
-			mgr.logger.Error("checking port failed", zap.String("listener_addr", addr), zap.Error(splitErr))
+			mgr.logger().Error("checking port failed", zap.String("listener_addr", addr), zap.Error(splitErr))
 		} else {
 			ci.ListenerPort = port
 		}
@@ -372,7 +374,7 @@ func (mgr *BackendConnManager) getBackendIO(ctx context.Context, cctx ConnContex
 			// NOTE: should use DNS name as much as possible
 			// Usually certs are signed with domain instead of IP addrs
 			// And `RemoteAddr()` will return IP addr
-			backendIO := pnet.PacketIO(pnet.NewPacketIO(cn, mgr.logger, mgr.config.ConnBufferSize, pnet.WithRemoteAddr(addr, cn.RemoteAddr()), pnet.WithWrapError(ErrBackendConn)))
+			backendIO := pnet.PacketIO(pnet.NewPacketIO(cn, mgr.logger(), mgr.config.ConnBufferSize, pnet.WithRemoteAddr(addr, cn.RemoteAddr()), pnet.WithWrapError(ErrBackendConn)))
 			// Publish before authentication so shutdown can interrupt the handshake.
 			mgr.publishBackend(backendIO, backend)
 			// ForceClose during dial wakes the new socket inside publishBackend.
@@ -394,9 +396,9 @@ func (mgr *BackendConnManager) getBackendIO(ctx context.Context, cctx ConnContex
 	duration := time.Since(startTime)
 	addGetBackendMetrics(duration, err == nil)
 	if err != nil {
-		mgr.logger.Error("get backend failed", zap.Duration("duration", duration), zap.Int("retry_count", retryCount), zap.NamedError("last_err", origErr))
+		mgr.logger().Error("get backend failed", zap.Duration("duration", duration), zap.Int("retry_count", retryCount), zap.NamedError("last_err", origErr))
 	} else if duration >= time.Second {
-		mgr.logger.Warn("get backend slow", zap.Duration("duration", duration), zap.Int("retry_count", retryCount), zap.NamedError("last_err", origErr),
+		mgr.logger().Warn("get backend slow", zap.Duration("duration", duration), zap.Int("retry_count", retryCount), zap.NamedError("last_err", origErr),
 			zap.String("backend_addr", mgr.ServerAddr()))
 	}
 	if err != nil && errors.Is(err, context.DeadlineExceeded) {
@@ -447,7 +449,7 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 			})
 		}
 	} else {
-		mgr.logger.Info("streaming forward too large packet", zap.Int("first_pkt_len", firstPktLen), zap.Stringer("cmd", cmd))
+		mgr.logger().Info("streaming forward too large packet", zap.Int("first_pkt_len", firstPktLen), zap.Stringer("cmd", cmd))
 	}
 
 	var stmtID uint32
@@ -471,7 +473,7 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 			}
 			// idle_time: maybe the idle time exceeds wait_timeout?
 			// execute_time and query: maybe this query causes TiDB OOM?
-			mgr.logger.Info("backend disconnects", zap.Duration("idle_time", now.Sub(mgr.lastActiveTime)),
+			mgr.logger().Info("backend disconnects", zap.Duration("idle_time", now.Sub(mgr.lastActiveTime)),
 				zap.Duration("execute_time", now.Sub(startTime)), zap.Stringer("cmd", cmd), zap.String("query", query))
 		}
 		mgr.lastActiveTime = now
@@ -536,7 +538,7 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 		if !pnet.IsMySQLError(err) {
 			return
 		} else {
-			mgr.logger.Debug("got a mysql error", zap.Error(err), zap.Stringer("cmd", cmd))
+			mgr.logger().Debug("got a mysql error", zap.Error(err), zap.Stringer("cmd", cmd))
 		}
 	}
 	if err == nil {
@@ -746,7 +748,7 @@ func (mgr *BackendConnManager) tryRedirect(ctx context.Context) {
 			// ForceClose stores SrcProxyQuit before it wakes this read. Do not replace that source.
 			mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(SrcBackendNetwork))
 			if ignoredErr := clientIO.GracefulClose(); ignoredErr != nil {
-				mgr.logger.Warn("graceful close client IO error", zap.Error(ignoredErr))
+				mgr.logger().Warn("graceful close client IO error", zap.Error(ignoredErr))
 			}
 		}
 		return
@@ -773,16 +775,16 @@ func (mgr *BackendConnManager) tryRedirect(ctx context.Context) {
 		mgr.handshakeHandler.OnHandshake(mgr, (*backendInst).Addr(), rs.err, SrcBackendNetwork)
 		return
 	}
-	newBackendIO := pnet.PacketIO(pnet.NewPacketIO(cn, mgr.logger, mgr.config.ConnBufferSize, pnet.WithRemoteAddr((*backendInst).Addr(), cn.RemoteAddr()), pnet.WithWrapError(ErrBackendConn)))
+	newBackendIO := pnet.PacketIO(pnet.NewPacketIO(cn, mgr.logger(), mgr.config.ConnBufferSize, pnet.WithRemoteAddr((*backendInst).Addr(), cn.RemoteAddr()), pnet.WithWrapError(ErrBackendConn)))
 
-	if rs.err = mgr.authenticator.handshakeSecondTime(mgr.logger, clientIO, newBackendIO, mgr.backendTLS, sessionToken); rs.err == nil {
+	if rs.err = mgr.authenticator.handshakeSecondTime(mgr.logger(), clientIO, newBackendIO, mgr.backendTLS, sessionToken); rs.err == nil {
 		rs.err = mgr.initSessionStates(newBackendIO, sessionStates)
 	} else {
 		mgr.handshakeHandler.OnHandshake(mgr, newBackendIO.RemoteAddr().String(), rs.err, Error2Source(rs.err))
 	}
 	if rs.err != nil {
 		if ignoredErr := newBackendIO.Close(); ignoredErr != nil && !pnet.IsDisconnectError(ignoredErr) {
-			mgr.logger.Error("close new backend connection failed", zap.Error(ignoredErr))
+			mgr.logger().Error("close new backend connection failed", zap.Error(ignoredErr))
 		}
 		return
 	}
@@ -794,7 +796,7 @@ func (mgr *BackendConnManager) tryRedirect(ctx context.Context) {
 	mgr.publishBackend(newBackendIO, *backendInst)
 	mgr.watchBackend(newBackendIO)
 	if ignoredErr := backendIO.Close(); ignoredErr != nil && !pnet.IsDisconnectError(ignoredErr) {
-		mgr.logger.Error("close previous backend connection failed", zap.Error(ignoredErr))
+		mgr.logger().Error("close previous backend connection failed", zap.Error(ignoredErr))
 	}
 	mgr.applyHealthPolicy()
 	mgr.handshakeHandler.OnHandshake(mgr, mgr.ServerAddr(), nil, SrcNone)
@@ -852,14 +854,14 @@ func (mgr *BackendConnManager) ForceClose() bool {
 		// Interrupt in-flight I/O and let the normal connection teardown release buffers.
 		// Closing the PacketIO here may race with ExecuteCmd() flushing to the client.
 		if err := clientIO.GracefulClose(); err != nil && !pnet.IsDisconnectError(err) {
-			mgr.logger.Warn("force close client IO error", zap.Error(err))
+			mgr.logger().Warn("force close client IO error", zap.Error(err))
 		}
 	}
 	if snap := mgr.backendSnap.Load(); snap != nil && snap.io != nil {
 		// ExecuteCmd may be blocked reading a backend that keeps its TCP connection open.
 		// Interrupt that read so the normal connection teardown can finish.
 		if err := snap.io.GracefulClose(); err != nil && !pnet.IsDisconnectError(err) {
-			mgr.logger.Warn("force close backend IO error", zap.Error(err))
+			mgr.logger().Warn("force close backend IO error", zap.Error(err))
 		}
 	}
 	return true
@@ -876,11 +878,11 @@ func (mgr *BackendConnManager) notifyRedirectResult(ctx context.Context, rs *red
 	}
 	if rs.err != nil {
 		err := eventReceiver.OnRedirectFail(rs.from, rs.to, mgr)
-		mgr.logger.Warn("redirect connection failed", zap.String("from", rs.from),
+		mgr.logger().Warn("redirect connection failed", zap.String("from", rs.from),
 			zap.String("to", rs.to), zap.NamedError("redirect_err", rs.err), zap.NamedError("notify_err", err))
 	} else {
 		err := eventReceiver.OnRedirectSucceed(rs.from, rs.to, mgr)
-		mgr.logger.Debug("redirect connection succeeds", zap.String("from", rs.from),
+		mgr.logger().Debug("redirect connection succeeds", zap.String("from", rs.from),
 			zap.String("to", rs.to), zap.Duration("lifetime", time.Since(mgr.createTime)), zap.NamedError("notify_err", err))
 	}
 }
@@ -917,7 +919,7 @@ func (mgr *BackendConnManager) tryGracefulClose(ctx context.Context) {
 	// Closing clientIO will cause the whole connection to be closed.
 	if clientIO := mgr.loadClientIO(); clientIO != nil {
 		if err := clientIO.GracefulClose(); err != nil {
-			mgr.logger.Warn("graceful close client IO error", zap.Error(err))
+			mgr.logger().Warn("graceful close client IO error", zap.Error(err))
 		}
 	}
 	mgr.closeStatus.CompareAndSwap(statusNotifyClose, statusClosing)
@@ -1024,7 +1026,7 @@ func (mgr *BackendConnManager) Close() error {
 		// The connection may have just received the redirecting signal.
 		if snap != nil && snap.backend != nil {
 			if err := eventReceiver.OnConnClosed(snap.backend.ID(), mgr); err != nil {
-				mgr.logger.Error("close connection error", zap.String("backend_id", snap.backend.ID()),
+				mgr.logger().Error("close connection error", zap.String("backend_id", snap.backend.ID()),
 					zap.String("backend_addr", snap.backend.Addr()), zap.NamedError("notify_err", err))
 			}
 		}
@@ -1054,7 +1056,7 @@ func (mgr *BackendConnManager) publishBackend(io pnet.PacketIO, backend router.B
 	// Store before checking closeStatus so either this path or ForceClose wakes it.
 	if mgr.closeStatus.Load() >= statusClosing {
 		if err := io.GracefulClose(); err != nil && !pnet.IsDisconnectError(err) {
-			mgr.logger.Warn("force close newly connected backend IO error", zap.Error(err))
+			mgr.logger().Warn("force close newly connected backend IO error", zap.Error(err))
 		}
 	}
 }
@@ -1101,7 +1103,7 @@ func (mgr *BackendConnManager) applyHealthPolicy() {
 		cfg = mgr.config.UnhealthyKeepAlive
 	}
 	if err := snap.io.SetKeepalive(cfg); err != nil {
-		mgr.logger.Warn("failed to set keepalive", zap.Stringer("backend_addr", snap.io.RemoteAddr()),
+		mgr.logger().Warn("failed to set keepalive", zap.Stringer("backend_addr", snap.io.RemoteAddr()),
 			zap.Bool("backend_healthy", healthy), zap.Error(err))
 	}
 }
@@ -1115,10 +1117,15 @@ func (mgr *BackendConnManager) SetQuitSourceByErr(err error) {
 	mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(Error2Source(err)))
 }
 
+func (mgr *BackendConnManager) logger() *zap.Logger {
+	return mgr.lg.Load()
+}
+
 // UpdateLogger add fields to the logger.
-// Note: it should be called within the lock.
+// Callers that also mutate session state hold processLock. The pointer is published
+// atomically, so a disconnect callback can load it without waiting for that lock.
 func (mgr *BackendConnManager) UpdateLogger(fields ...zap.Field) {
-	mgr.logger = mgr.logger.With(fields...)
+	mgr.lg.Store(mgr.logger().With(fields...))
 }
 
 // ConnInfo returns detailed info of the connection, which should not be logged too many times.
@@ -1140,7 +1147,7 @@ func (mgr *BackendConnManager) onClientDisconnect(cause peeractive.PeerClose) {
 	// Record the source before aborting. The backend close reaches the same
 	// watcher, so the source distinguishes it from a backend failure.
 	if mgr.quitSource.CompareAndSwap(int32(SrcNone), int32(SrcClientNetwork)) {
-		mgr.logger.Info("client connection is closed, close backend connection",
+		mgr.logger().Info("client connection is closed, close backend connection",
 			zap.String("backend_addr", mgr.ServerAddr()),
 			zap.Stringer("peer_close", cause))
 	}
@@ -1211,12 +1218,12 @@ func (mgr *BackendConnManager) closeClientFromBackend(cause peeractive.PeerClose
 			healthy = snap.backend.Healthy()
 		}
 	}
-	mgr.logger.Info("backend connection is closed, close client connection",
+	mgr.logger().Info("backend connection is closed, close client connection",
 		zap.String("backend_addr", addr), zap.Bool("backend_healthy", healthy),
 		zap.Stringer("peer_close", cause))
 	if clientIO := mgr.loadClientIO(); clientIO != nil {
 		if err := clientIO.GracefulClose(); err != nil && !pnet.IsDisconnectError(err) {
-			mgr.logger.Warn("graceful close client IO error", zap.Error(err))
+			mgr.logger().Warn("graceful close client IO error", zap.Error(err))
 		}
 	}
 }
@@ -1227,6 +1234,6 @@ func (mgr *BackendConnManager) abortBackend() {
 		return
 	}
 	if err := snap.io.Abort(); err != nil && !errors.Is(err, net.ErrClosed) && !pnet.IsDisconnectError(err) {
-		mgr.logger.Warn("abort backend connection failed", zap.Error(err))
+		mgr.logger().Warn("abort backend connection failed", zap.Error(err))
 	}
 }
