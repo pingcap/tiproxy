@@ -607,7 +607,7 @@ func TestHandshakePacketSizeLimit(t *testing.T) {
 			return err
 		}
 
-		oversizedPacket := make([]byte, maxHandshakePacketSize+1)
+		oversizedPacket := make([]byte, maxAuthPacketSize+1)
 		binary.LittleEndian.PutUint32(oversizedPacket[0:4], ts.mc.capability.Uint32())
 
 		return packetIO.WritePacket(oversizedPacket, true)
