@@ -2048,6 +2048,90 @@ func TestCloseWhileConnect(t *testing.T) {
 	ts.runTests(runners)
 }
 
+// TestChangeUserPacketSizeLimit rejects COM_CHANGE_USER before ReadPacket when the
+// first physical fragment exceeds maxAuthPacketSize. The max-fragment case sends
+// only the header, so a regression that reads the body blocks until the deadline.
+func TestChangeUserPacketSizeLimit(t *testing.T) {
+	tests := []struct {
+		name   string
+		cfg    cfgOverrider
+		client func(ts *backendMgrTester, packetIO pnet.PacketIO) error
+	}{
+		{
+			name: "above cap",
+			client: func(_ *backendMgrTester, packetIO pnet.PacketIO) error {
+				packetIO.ResetSequence()
+				data := make([]byte, maxAuthPacketSize+1)
+				data[0] = pnet.ComChangeUser.Byte()
+				return packetIO.WritePacket(data, true)
+			},
+		},
+		{
+			// The header is written on the TCP socket, so this case stays on plaintext.
+			name: "max physical fragment",
+			cfg: func(cfg *testConfig) {
+				cfg.clientConfig.capability &^= pnet.ClientSSL
+			},
+			client: func(ts *backendMgrTester, packetIO pnet.PacketIO) error {
+				if err := packetIO.Flush(); err != nil {
+					return err
+				}
+				hdr := []byte{0xff, 0xff, 0xff, 0x00, pnet.ComChangeUser.Byte()}
+				for len(hdr) > 0 {
+					n, err := ts.tc.clientConn.Write(hdr)
+					if err != nil {
+						return err
+					}
+					hdr = hdr[n:]
+				}
+				return nil
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var overs []cfgOverrider
+			if tt.cfg != nil {
+				overs = append(overs, tt.cfg)
+			}
+			ts := newBackendMgrTester(t, overs...)
+			ts.runTests([]runner{{
+				client:  ts.mc.authenticate,
+				proxy:   ts.firstHandshake4Proxy,
+				backend: ts.handshake4Backend,
+			}})
+			backendIO := ts.mp.loadBackendIO()
+			require.NotNil(t, backendIO)
+			before := backendIO.OutBytes()
+			done := make(chan struct{})
+			ts.runAndCheck(t, func(t *testing.T, suite *testSuite) {
+				require.ErrorIs(t, suite.mp.err, pnet.ErrPacketTooLarge)
+				require.ErrorContains(t, suite.mp.err, "COM_CHANGE_USER")
+				require.Equal(t, SrcClientHandshake, Error2Source(suite.mp.err))
+				require.Equal(t, SrcClientHandshake, suite.mp.QuitSource())
+				require.Equal(t, before, suite.mp.loadBackendIO().OutBytes())
+			}, func(packetIO pnet.PacketIO) error {
+				return tt.client(ts, packetIO)
+			}, func(packetIO pnet.PacketIO) error {
+				select {
+				case <-done:
+					return nil
+				case <-time.After(3 * time.Second):
+					return packetIO.Close()
+				}
+			}, func(clientIO, _ pnet.PacketIO) error {
+				defer close(done)
+				if err := ts.tc.proxyClientConn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+					return err
+				}
+				clientIO.ResetSequence()
+				_, err := ts.mp.ExecuteCmd(context.Background())
+				return err
+			})
+		})
+	}
+}
+
 // TestExecuteCmdStreamingForwardLargeQuery exercises the path where the first physical
 // fragment length is MaxPayloadLen so the proxy forwards COM_QUERY via ForwardPacketTo
 // instead of buffering the whole logical packet.

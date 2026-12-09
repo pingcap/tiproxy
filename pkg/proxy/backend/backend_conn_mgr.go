@@ -432,11 +432,19 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 	mgr.readingCmd.Store(true)
 	defer mgr.readingCmd.Store(false)
 	cmd = pnet.Command(firstByte)
+	// COM_CHANGE_USER is rewritten before forwarding, so it cannot be streamed.
+	// Reject it before ReadPacket. Otherwise a first fragment of MaxPayloadLen
+	// makes ReadPacket append every following fragment with no total limit.
+	if cmd == pnet.ComChangeUser && firstPktLen > maxAuthPacketSize {
+		err = errors.Wrapf(pnet.ErrPacketTooLarge, "COM_CHANGE_USER packet exceeds %d bytes", maxAuthPacketSize)
+		mgr.SetQuitSourceByErr(err)
+		return
+	}
 	var request []byte
 	// If the packet is too large, forward it in the streaming mode to avoid OOM.
 	// In this case, the request won't be captured.
 	streamingForward := true
-	if firstPktLen < streamingForwardThreshold || cmd == pnet.ComChangeUser {
+	if firstPktLen < streamingForwardThreshold {
 		request, err = clientIO.ReadPacket()
 		if err != nil {
 			mgr.SetQuitSourceByErr(err)

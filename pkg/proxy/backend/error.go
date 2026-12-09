@@ -75,7 +75,8 @@ const (
 	SrcNone ErrorSource = iota
 	// SrcClientNetwork includes: EOF; reset by peer; connection refused; io timeout
 	SrcClientNetwork
-	// SrcClientHandshake includes: client capability unsupported; TLS handshake fails
+	// SrcClientHandshake includes: client capability unsupported; TLS handshake fails;
+	// handshake response or COM_CHANGE_USER exceeds maxAuthPacketSize.
 	SrcClientHandshake
 	// SrcClientAuthFail includes: backend returns auth fail
 	SrcClientAuthFail
