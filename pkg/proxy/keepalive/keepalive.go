@@ -5,6 +5,7 @@ package keepalive
 
 import (
 	"net"
+	"time"
 
 	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/errors"
@@ -36,4 +37,18 @@ func SetKeepalive(conn net.Conn, cfg config.KeepAlive) error {
 		}
 		terr = setTimeout(fd, cfg)
 	}))
+}
+
+// linuxUserTimeout is the TCP_USER_TIMEOUT value. See config.KeepAlive.Timeout.
+// A timeout below Idle+Cnt*Intvl is raised. Zero stays unset.
+func linuxUserTimeout(cfg config.KeepAlive) time.Duration {
+	timeout := cfg.Timeout
+	if !cfg.Enabled || timeout <= 0 || cfg.Idle <= 0 || cfg.Cnt <= 0 || cfg.Intvl <= 0 {
+		return timeout
+	}
+	budget := cfg.Idle + time.Duration(cfg.Cnt)*cfg.Intvl
+	if timeout < budget {
+		return budget
+	}
+	return timeout
 }
