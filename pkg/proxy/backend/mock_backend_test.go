@@ -68,7 +68,7 @@ func (mb *mockBackend) authenticate(packetIO pnet.PacketIO) error {
 		return packetIO.Close()
 	}
 	if mb.proxyProtocol {
-		packetIO.ApplyOpts(pnet.WithProxy)
+		packetIO.ApplyOpts(pnet.WithProxy(nil))
 	}
 	var err error
 	// write initial handshake

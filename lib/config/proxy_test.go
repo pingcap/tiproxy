@@ -296,6 +296,30 @@ func TestProxyCheck(t *testing.T) {
 		},
 		{
 			pre: func(t *testing.T, c *Config) {
+				c.Proxy.ProxyProtocolNetworks = []string{"not-an-ip"}
+			},
+			err: ErrInvalidConfigValue,
+		},
+		{
+			pre: func(t *testing.T, c *Config) {
+				c.Proxy.ProxyProtocolNetworks = []string{"::ffff:192.0.2.123/32"}
+			},
+			err: ErrInvalidConfigValue,
+		},
+		{
+			pre: func(t *testing.T, c *Config) {
+				c.Proxy.ProxyProtocolNetworks = []string{"::ffff:192.0.2.123/96"}
+			},
+			err: ErrInvalidConfigValue,
+		},
+		{
+			pre: func(t *testing.T, c *Config) {
+				c.Proxy.ProxyProtocolNetworks = []string{"::192.0.2.123/32"}
+			},
+			err: ErrInvalidConfigValue,
+		},
+		{
+			pre: func(t *testing.T, c *Config) {
 				c.Proxy.ConnBufferSize = 100 * 1024 * 1024
 			},
 			err: ErrInvalidConfigValue,
@@ -560,19 +584,89 @@ func TestParseNSServers(t *testing.T) {
 	}
 }
 
+func TestParseProxyProtocolNetworks(t *testing.T) {
+	tests := []struct {
+		name      string
+		in        []string
+		contained string
+		also      string
+		absent    string
+		canonical string
+		wantErr   bool
+		errMsg    string
+	}{
+		{name: "empty"},
+		{name: "cidr and ip", in: []string{"10.0.0.0/8", "192.168.1.10"}, contained: "10.1.2.3", absent: "11.0.0.1"},
+		{name: "ipv6", in: []string{"2001:db8::1"}, contained: "2001:db8::1", absent: "2001:db8::2"},
+		{name: "ipv6 slash 32", in: []string{"::/32"}, contained: "::1", absent: "192.0.2.123"},
+		{name: "ipv4 mapped", in: []string{"::ffff:192.0.2.123"}, contained: "192.0.2.123", also: "::ffff:192.0.2.123", absent: "::1", canonical: "192.0.2.123/32"},
+		{name: "ipv4 mapped cidr", in: []string{"::ffff:10.0.0.0/104"}, contained: "10.1.2.3", also: "::ffff:10.1.2.3", absent: "::1", canonical: "10.0.0.0/8"},
+		{name: "ipv4 mapped host cidr", in: []string{"::ffff:192.0.2.123/128"}, contained: "192.0.2.123", also: "::ffff:192.0.2.123", absent: "::1", canonical: "192.0.2.123/32"},
+		{name: "ipv4 mapped prefix 97", in: []string{"::ffff:192.0.2.123/97"}, contained: "192.0.2.123", absent: "8.8.8.8", canonical: "128.0.0.0/1"},
+		{name: "bad", in: []string{"nope"}, wantErr: true},
+		{name: "empty item", in: []string{"10.0.0.0/8", " "}, wantErr: true},
+		{name: "ipv4 mapped short prefix", in: []string{"::ffff:192.0.2.123/32"}, wantErr: true, errMsg: "between 97 and 128"},
+		{name: "ipv4 mapped prefix 95", in: []string{"::ffff:192.0.2.123/95"}, wantErr: true, errMsg: "between 97 and 128"},
+		{name: "ipv4 mapped hex prefix", in: []string{"::ffff:c000:27b/32"}, wantErr: true, errMsg: "between 97 and 128"},
+		{name: "ipv4 mapped prefix 96", in: []string{"::ffff:192.0.2.123/96"}, wantErr: true, errMsg: "0.0.0.0/0"},
+		{name: "ipv4 mapped hex prefix 96", in: []string{"::ffff:c000:27b/96"}, wantErr: true, errMsg: "0.0.0.0/0"},
+		{name: "ipv4 compatible prefix 32", in: []string{"::192.0.2.123/32"}, wantErr: true, errMsg: "between 97 and 128"},
+		{name: "ipv4 compatible prefix 96", in: []string{"::192.0.2.123/96"}, wantErr: true, errMsg: "between 97 and 128"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ps := &ProxyServer{ProxyServerOnline: ProxyServerOnline{ProxyProtocolNetworks: test.in}}
+			nets, err := ps.ParseProxyProtocolNetworks()
+			if test.wantErr {
+				require.ErrorIs(t, err, ErrInvalidConfigValue)
+				if test.errMsg != "" {
+					require.ErrorContains(t, err, test.errMsg)
+				}
+				return
+			}
+			require.NoError(t, err)
+			if test.contained == "" {
+				require.Nil(t, nets)
+				return
+			}
+			require.True(t, cidrListContains(nets, test.contained))
+			require.False(t, cidrListContains(nets, test.absent))
+			if test.also != "" {
+				require.True(t, cidrListContains(nets, test.also))
+			}
+			if test.canonical != "" {
+				require.Equal(t, test.canonical, nets[0].String())
+			}
+		})
+	}
+}
+
+func cidrListContains(nets []*net.IPNet, ip string) bool {
+	parsed := net.ParseIP(ip)
+	for _, n := range nets {
+		if n.Contains(parsed) {
+			return true
+		}
+	}
+	return false
+}
+
 func TestCloneConfig(t *testing.T) {
 	cfg := testProxyConfig
 	cfg.Labels = map[string]string{"a": "b"}
 	cfg.Proxy.PublicEndpoints = []string{"1.1.1.0/24"}
+	cfg.Proxy.ProxyProtocolNetworks = []string{"10.0.0.0/8"}
 	clone := cfg.Clone()
 	require.Equal(t, cfg, *clone)
 	cfg.Labels["c"] = "d"
 	cfg.Proxy.PublicEndpoints[0] = "2.2.2.0/24"
+	cfg.Proxy.ProxyProtocolNetworks[0] = "11.0.0.0/8"
 	cfg.Proxy.FailBackendList[0] = "db-tidb-9"
 	cfg.Proxy.BackendClusters[0].Name = "cluster-updated"
 	cfg.Proxy.BackendClusters[0].NSServers[0] = "10.0.0.9"
 	require.NotContains(t, clone.Labels, "c")
 	require.Equal(t, []string{"1.1.1.0/24"}, clone.Proxy.PublicEndpoints)
+	require.Equal(t, []string{"10.0.0.0/8"}, clone.Proxy.ProxyProtocolNetworks)
 	require.Equal(t, []string{"db-tidb-0", "db-tidb-1"}, clone.Proxy.FailBackendList)
 	require.Equal(t, "cluster-a", clone.Proxy.BackendClusters[0].Name)
 	require.Equal(t, []string{"10.0.0.2", "10.0.0.3"}, clone.Proxy.BackendClusters[0].NSServers)

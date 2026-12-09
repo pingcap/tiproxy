@@ -10,6 +10,15 @@
 #   "v2" => accept proxy protocol if any, require backends to support proxy protocol.
 # proxy-protocol = ""
 
+# proxy-protocol-networks limits which real TCP peers may send a PROXY protocol header.
+# The check uses the TCP peer, not the source address inside the header.
+# possible values:
+#   empty => accept a header from any peer.
+#   ["10.0.0.0/8", "192.168.1.10"] => honor the header only from these peers.
+#   Other peers are direct clients. A PROXY header from them is rejected.
+#   IPv4-embedded IPv6 prefixes of 96 or less are rejected.
+# proxy-protocol-networks = []
+
 # graceful-wait-before-shutdown is recommanded to be set to 0 when there's no other proxy(e.g. NLB) between the client and TiProxy.
 # possible values:
 # 	0 => begin to drain clients immediately.

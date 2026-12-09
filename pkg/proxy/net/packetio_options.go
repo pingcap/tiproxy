@@ -11,8 +11,12 @@ import (
 
 type PacketIOption = func(*packetIO)
 
-func WithProxy(pi *packetIO) {
-	pi.EnableProxyServer()
+// WithProxy accepts a PROXY protocol header. A nil or empty list accepts one from any peer.
+func WithProxy(nets []*net.IPNet) PacketIOption {
+	return func(pi *packetIO) {
+		pi.proxyNetworks = nets
+		pi.EnableProxyServer()
+	}
 }
 
 func WithWrapError(err error) func(pi *packetIO) {

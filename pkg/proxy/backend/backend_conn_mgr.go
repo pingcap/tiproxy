@@ -103,6 +103,9 @@ type BCConfig struct {
 	ConnBufferSize    int
 	ProxyProtocol     bool
 	RequireBackendTLS bool
+	// ProxyProtocolNetworks, when non-empty, is the only set of real TCP peers that may
+	// send a PROXY header. Nil or empty accepts a header from any peer.
+	ProxyProtocolNetworks []*net.IPNet
 }
 
 func (cfg *BCConfig) check() {

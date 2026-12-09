@@ -34,13 +34,15 @@ type serverState struct {
 	unhealthyKeepAlive config.KeepAlive
 	clients            map[uint64]*client.ClientConnection
 	publicEndpoints    []*net.IPNet
-	maxConnections     uint64
-	connBufferSize     int
-	requireBackendTLS  bool
-	tcpKeepAlive       bool
-	proxyProtocol      bool
-	gracefulWait       int // graceful-wait-before-shutdown
-	gracefulClose      int // graceful-close-conn-timeout
+	// proxyProtocolNetworks is empty when any peer may send a PROXY header.
+	proxyProtocolNetworks []*net.IPNet
+	maxConnections        uint64
+	connBufferSize        int
+	requireBackendTLS     bool
+	tcpKeepAlive          bool
+	proxyProtocol         bool
+	gracefulWait          int // graceful-wait-before-shutdown
+	gracefulClose         int // graceful-close-conn-timeout
 }
 
 type BackendDialer interface {
@@ -175,11 +177,20 @@ func (s *SQLServer) reset(cfg *config.Config) {
 	if parseErr != nil {
 		s.logger.Warn("failed to parse public endpoints", zap.Error(parseErr))
 	}
+	nets, netErr := cfg.Proxy.ParseProxyProtocolNetworks()
+	if netErr != nil {
+		// Check rejects this before a reload is applied. Keep the previous list so a
+		// bad reload cannot fall open to any peer.
+		s.logger.Warn("failed to parse proxy-protocol-networks, keeping the previous list", zap.Error(netErr))
+	}
 	s.mu.Lock()
 	s.mu.tcpKeepAlive = cfg.Proxy.FrontendKeepalive.Enabled
 	s.mu.maxConnections = cfg.Proxy.MaxConnections
 	s.mu.requireBackendTLS = cfg.Security.RequireBackendTLS
 	s.mu.proxyProtocol = cfg.Proxy.ProxyProtocol != ""
+	if netErr == nil {
+		s.mu.proxyProtocolNetworks = nets
+	}
 	s.mu.gracefulWait = cfg.Proxy.GracefulWaitBeforeShutdown
 	s.mu.gracefulClose = cfg.Proxy.GracefulCloseConnTimeout
 	s.mu.healthyKeepAlive = cfg.Proxy.BackendHealthyKeepalive
@@ -308,14 +319,15 @@ func (s *SQLServer) onConn(ctx context.Context, conn net.Conn, addr string) {
 			zap.String("addr", addr))
 		clientConn := client.NewClientConnection(logger.Named("conn"), conn, s.certMgr.ServerSQLTLS(), s.certMgr.SQLTLS(),
 			s.hsHandler, s.cpt, connID, addr, &backend.BCConfig{
-				ProxyProtocol:       s.mu.proxyProtocol,
-				RequireBackendTLS:   s.mu.requireBackendTLS,
-				HealthyKeepAlive:    s.mu.healthyKeepAlive,
-				UnhealthyKeepAlive:  s.mu.unhealthyKeepAlive,
-				ConnBufferSize:      s.mu.connBufferSize,
-				FromPublicEndpoints: s.fromPublicEndpoint,
-				ShuttingDown:        s.shuttingDown.Load,
-				PeerPoller:          s.peerPoller,
+				ProxyProtocol:         s.mu.proxyProtocol,
+				ProxyProtocolNetworks: s.mu.proxyProtocolNetworks,
+				RequireBackendTLS:     s.mu.requireBackendTLS,
+				HealthyKeepAlive:      s.mu.healthyKeepAlive,
+				UnhealthyKeepAlive:    s.mu.unhealthyKeepAlive,
+				ConnBufferSize:        s.mu.connBufferSize,
+				FromPublicEndpoints:   s.fromPublicEndpoint,
+				ShuttingDown:          s.shuttingDown.Load,
+				PeerPoller:            s.peerPoller,
 				DialContext: func(ctx context.Context, backendInst router.BackendInst, addr string) (net.Conn, error) {
 					if s.dialer != nil {
 						return s.dialer.DialContext(ctx, "tcp", addr, backendInst.ClusterName())

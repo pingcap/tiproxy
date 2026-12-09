@@ -32,6 +32,13 @@ func NetAddr2IP(addr net.Addr) (net.IP, error) {
 	if addr == nil || reflect.ValueOf(addr).IsNil() {
 		return nil, errors.New("address is nil")
 	}
+	// TCPAddr.String includes the zone (fe80::1234%en0), which ParseIP rejects.
+	if ip, ok := ipFromAddr(addr); ok {
+		if len(ip) == 0 {
+			return nil, errors.Errorf("failed to parse IP '%s'", addr.String())
+		}
+		return append(net.IP(nil), ip...), nil
+	}
 	value := addr.String()
 	ipStr, _, err := net.SplitHostPort(value)
 	if err != nil {
@@ -42,6 +49,19 @@ func NetAddr2IP(addr net.Addr) (net.IP, error) {
 		return nil, errors.Errorf("failed to parse IP '%s'", value)
 	}
 	return ip, nil
+}
+
+func ipFromAddr(addr net.Addr) (net.IP, bool) {
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		return a.IP, true
+	case *net.UDPAddr:
+		return a.IP, true
+	case *net.IPAddr:
+		return a.IP, true
+	default:
+		return nil, false
+	}
 }
 
 func CIDRContainsIP(cidrList []*net.IPNet, ip net.IP) (bool, error) {
