@@ -84,7 +84,8 @@ func TestProxyAllowlist(t *testing.T) {
 				// Use the accepted peer so the test does not assume IPv4 localhost.
 				prw := newProxyServer(newBasicReadWriter(c, DefaultConnBufferSize), []*net.IPNet{peerIPNet(t, c.RemoteAddr())}, nil)
 				data := make([]byte, len(message))
-				n, err := prw.Read(data)
+				// Peek may leave only the first chunk buffered. Read can return that chunk alone.
+				n, err := io.ReadFull(prw, data)
 				require.NoError(t, err)
 				require.Equal(t, len(message), n)
 				require.Equal(t, addr.String(), prw.RemoteAddr().String())
@@ -94,8 +95,12 @@ func TestProxyAllowlist(t *testing.T) {
 	})
 
 	t.Run("untrusted header", func(t *testing.T) {
+		// The header is flushed before the payload. Rejecting it must not close the
+		// connection until the sender finishes, or the payload flush can fail.
+		flushed := make(chan struct{})
 		testkit.TestTCPConn(t,
 			func(t *testing.T, c net.Conn) {
+				defer close(flushed)
 				prw := newProxyClient(newBasicReadWriter(c, DefaultConnBufferSize), p)
 				_, err := prw.Write(message)
 				require.NoError(t, err)
@@ -109,6 +114,7 @@ func TestProxyAllowlist(t *testing.T) {
 				require.ErrorIs(t, err, ErrUntrustedProxyProtocol)
 				require.Equal(t, realPeer, prw.RemoteAddr().String())
 				require.Nil(t, prw.Proxy())
+				<-flushed
 			}, 1)
 	})
 
@@ -122,7 +128,7 @@ func TestProxyAllowlist(t *testing.T) {
 				realPeer := c.RemoteAddr().String()
 				prw := newProxyServer(newBasicReadWriter(c, DefaultConnBufferSize), []*net.IPNet{untrusted}, nil)
 				data := make([]byte, len(message))
-				n, err := prw.Read(data)
+				n, err := io.ReadFull(prw, data)
 				require.NoError(t, err)
 				require.Equal(t, len(message), n)
 				require.Equal(t, message, data[:n])
