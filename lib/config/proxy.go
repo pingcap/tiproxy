@@ -41,13 +41,16 @@ type Config struct {
 
 type KeepAlive struct {
 	Enabled bool `yaml:"enabled" toml:"enabled" json:"enabled" reloadable:"true"`
-	// Idle, Cnt, and Intvl works only when the connection is idle. User packets will interrupt keep-alive.
-	// If the peer crashes and doesn't send any packets, the connection will be closed within Idle+Cnt*Intvl.
+	// Idle, Cnt, and Intvl work only when the connection is idle. User packets interrupt keep-alive.
+	// If the peer crashes and sends nothing, the connection is closed within Idle+Cnt*Intvl.
 	Idle  time.Duration `yaml:"idle" toml:"idle" json:"idle" reloadable:"true"`
 	Cnt   int           `yaml:"cnt" toml:"cnt" json:"cnt" reloadable:"true"`
 	Intvl time.Duration `yaml:"intvl" toml:"intvl" json:"intvl" reloadable:"true"`
-	// Timeout is the timeout of waiting ACK. It works for both user packets and keep-alive.
-	// It is suggested to be equal or close to Cnt*Intvl.
+	// Timeout bounds unacknowledged sends, so TiProxy does not hang after a backend disappears
+	// without a RST. On Linux this is TCP_USER_TIMEOUT. A non-zero value replaces Cnt and includes
+	// Idle, so it must be at least Idle+Cnt*Intvl; a smaller value is raised to that budget.
+	// After the backend disappears, the health check fails and connections switch to the
+	// unhealthy keepalive timeout.
 	Timeout time.Duration `yaml:"timeout" toml:"timeout" json:"timeout" reloadable:"true"`
 }
 
@@ -212,12 +215,12 @@ func DefaultKeepAlive() (frontend, backendHealthy, backendUnhealthy KeepAlive) {
 	backendHealthy.Idle = 60 * time.Second
 	backendHealthy.Cnt = 5
 	backendHealthy.Intvl = 3 * time.Second
-	backendHealthy.Timeout = 15 * time.Second
+	backendHealthy.Timeout = backendHealthy.Idle + time.Duration(backendHealthy.Cnt)*backendHealthy.Intvl
 	backendUnhealthy.Enabled = true
 	backendUnhealthy.Idle = 10 * time.Second
 	backendUnhealthy.Cnt = 5
 	backendUnhealthy.Intvl = 1 * time.Second
-	backendUnhealthy.Timeout = 5 * time.Second
+	backendUnhealthy.Timeout = backendUnhealthy.Idle + time.Duration(backendUnhealthy.Cnt)*backendUnhealthy.Intvl
 	return
 }
 
