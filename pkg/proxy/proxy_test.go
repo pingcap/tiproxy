@@ -573,6 +573,7 @@ func TestWatchCfg(t *testing.T) {
 				MaxConnections:           100,
 				ConnBufferSize:           1024 * 1024,
 				ProxyProtocol:            "v2",
+				ProxyProtocolNetworks:    []string{"127.0.0.0/8"},
 				GracefulCloseConnTimeout: 100,
 			},
 		},
@@ -588,10 +589,57 @@ func TestWatchCfg(t *testing.T) {
 			server.mu.maxConnections == cfg.Proxy.MaxConnections &&
 			server.mu.connBufferSize == cfg.Proxy.ConnBufferSize &&
 			server.mu.proxyProtocol == (cfg.Proxy.ProxyProtocol != "") &&
+			len(server.mu.proxyProtocolNetworks) == 1 &&
+			server.mu.proxyProtocolNetworks[0].Contains(net.ParseIP("127.0.0.1")) &&
 			server.mu.gracefulWait == cfg.Proxy.GracefulWaitBeforeShutdown
 	}, 3*time.Second, 10*time.Millisecond)
 	server.PreClose()
 	require.NoError(t, server.Close())
+}
+
+func TestProxyProtocolNetworksKeepPrevious(t *testing.T) {
+	server, err := NewSQLServer(zap.NewNop(), &config.Config{
+		Proxy: config.ProxyServer{
+			ProxyServerOnline: config.ProxyServerOnline{
+				ProxyProtocol:         "v2",
+				ProxyProtocolNetworks: []string{"10.0.0.0/8"},
+			},
+		},
+	}, nil, id.NewIDManager(), nil, nil, backend.NewDefaultHandshakeHandler(nil), nil, nil)
+	require.NoError(t, err)
+	defer func() {
+		server.PreClose()
+		require.NoError(t, server.Close())
+	}()
+
+	require.Len(t, server.mu.proxyProtocolNetworks, 1)
+	require.True(t, server.mu.proxyProtocolNetworks[0].Contains(net.ParseIP("10.1.2.3")))
+
+	server.reset(&config.Config{
+		Proxy: config.ProxyServer{
+			ProxyServerOnline: config.ProxyServerOnline{
+				ProxyProtocol:         "v2",
+				ProxyProtocolNetworks: []string{"::ffff:192.0.2.123/32"},
+				MaxConnections:        7,
+			},
+		},
+	})
+	require.Equal(t, uint64(7), server.mu.maxConnections)
+	require.Len(t, server.mu.proxyProtocolNetworks, 1)
+	require.True(t, server.mu.proxyProtocolNetworks[0].Contains(net.ParseIP("10.1.2.3")))
+	require.False(t, server.mu.proxyProtocolNetworks[0].Contains(net.ParseIP("::1")))
+
+	server.reset(&config.Config{
+		Proxy: config.ProxyServer{
+			ProxyServerOnline: config.ProxyServerOnline{
+				ProxyProtocol:         "v2",
+				ProxyProtocolNetworks: []string{"192.168.0.0/16"},
+			},
+		},
+	})
+	require.Len(t, server.mu.proxyProtocolNetworks, 1)
+	require.True(t, server.mu.proxyProtocolNetworks[0].Contains(net.ParseIP("192.168.1.1")))
+	require.False(t, server.mu.proxyProtocolNetworks[0].Contains(net.ParseIP("10.1.2.3")))
 }
 
 func findFreePortRange(t *testing.T, size int) (start, end int) {

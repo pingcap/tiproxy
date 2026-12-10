@@ -63,6 +63,9 @@ type ProxyServerOnline struct {
 	// The config values can be aggressive because the backend may stop anytime.
 	BackendUnhealthyKeepalive KeepAlive `yaml:"backend-unhealthy-keepalive" toml:"backend-unhealthy-keepalive" json:"backend-unhealthy-keepalive"`
 	ProxyProtocol             string    `yaml:"proxy-protocol,omitempty" toml:"proxy-protocol,omitempty" json:"proxy-protocol,omitempty" reloadable:"true"`
+	// ProxyProtocolNetworks is the real TCP peers allowed to send a PROXY protocol header.
+	// Empty accepts any peer. Any other list honors the header only when the peer matches.
+	ProxyProtocolNetworks []string `yaml:"proxy-protocol-networks,omitempty" toml:"proxy-protocol-networks,omitempty" json:"proxy-protocol-networks,omitempty" reloadable:"true"`
 	// In k8s, the pod terminationGracePeriodSeconds can be set to very long so that these configs can be updated online.
 	GracefulWaitBeforeShutdown int `yaml:"graceful-wait-before-shutdown,omitempty" toml:"graceful-wait-before-shutdown,omitempty" json:"graceful-wait-before-shutdown,omitempty" reloadable:"true"`
 	GracefulCloseConnTimeout   int `yaml:"graceful-close-conn-timeout" toml:"graceful-close-conn-timeout" json:"graceful-close-conn-timeout" reloadable:"true"`
@@ -190,6 +193,7 @@ func (cfg *Config) Clone() *Config {
 	newCfg := *cfg
 	newCfg.Labels = maps.Clone(cfg.Labels)
 	newCfg.Proxy.PublicEndpoints = slices.Clone(cfg.Proxy.PublicEndpoints)
+	newCfg.Proxy.ProxyProtocolNetworks = slices.Clone(cfg.Proxy.ProxyProtocolNetworks)
 	newCfg.Proxy.BackendClusters = slices.Clone(cfg.Proxy.BackendClusters)
 	newCfg.Proxy.FailBackendList = slices.Clone(cfg.Proxy.FailBackendList)
 	for i := range newCfg.Proxy.BackendClusters {
@@ -326,6 +330,9 @@ func (ps *ProxyServer) Check() error {
 		}
 	}
 
+	if _, err := ps.ParseProxyProtocolNetworks(); err != nil {
+		return err
+	}
 	if ps.FailoverTimeout < 0 {
 		return errors.Wrapf(ErrInvalidConfigValue, "proxy.failover-timeout must be greater than or equal to 0")
 	}
@@ -407,6 +414,66 @@ func normalizeNSServer(server string) (string, error) {
 		return "", errors.Wrapf(ErrInvalidConfigValue, "host is invalid")
 	}
 	return net.JoinHostPort(server, "53"), nil
+}
+
+// ParseProxyProtocolNetworks parses proxy.proxy-protocol-networks.
+// A nil network list accepts a header from any peer.
+func (ps *ProxyServer) ParseProxyProtocolNetworks() (nets []*net.IPNet, err error) {
+	if len(ps.ProxyProtocolNetworks) == 0 {
+		return nil, nil
+	}
+	nets = make([]*net.IPNet, 0, len(ps.ProxyProtocolNetworks))
+	for i, raw := range ps.ProxyProtocolNetworks {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			return nil, errors.Wrapf(ErrInvalidConfigValue, "proxy.proxy-protocol-networks[%d] is empty", i)
+		}
+		cidr, parseErr := parseProxyProtocolNetwork(item)
+		if parseErr != nil {
+			return nil, errors.Wrapf(ErrInvalidConfigValue, "invalid proxy.proxy-protocol-networks %s: %v", item, parseErr)
+		}
+		nets = append(nets, cidr)
+	}
+	return nets, nil
+}
+
+func parseProxyProtocolNetwork(item string) (*net.IPNet, error) {
+	if strings.Contains(item, "/") {
+		if err := rejectEmbeddedIPv4Prefix(item); err != nil {
+			return nil, err
+		}
+		_, cidr, err := net.ParseCIDR(item)
+		return cidr, err
+	}
+	ip := net.ParseIP(item)
+	if ip == nil {
+		return nil, errors.Errorf("invalid IP %s", item)
+	}
+	// 4-byte form. "::ffff:192.0.2.123/32" is an IPv6 prefix and is rejected above.
+	if v4 := ip.To4(); v4 != nil {
+		return &net.IPNet{IP: v4, Mask: net.CIDRMask(32, 32)}, nil
+	}
+	return &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)}, nil
+}
+
+// rejectEmbeddedIPv4Prefix rejects a prefix that does not name the IPv4 address
+// embedded in the text. ::ffff:192.0.2.123/32 parses as ::/32, and /96 is 0.0.0.0/0.
+// ::192.0.2.123 is the same kind of text but is not IPv4-mapped. Prefixes above 96
+// still name an IPv4 network, so ParseCIDR can keep those.
+func rejectEmbeddedIPv4Prefix(item string) error {
+	ipStr, prefixStr, ok := strings.Cut(item, "/")
+	if !ok || !strings.Contains(ipStr, ":") {
+		return nil
+	}
+	ip := net.ParseIP(ipStr)
+	bits, convErr := strconv.Atoi(prefixStr)
+	if ip == nil || convErr != nil || bits > 96 || (ip.To4() == nil && !strings.Contains(ipStr, ".")) {
+		return nil
+	}
+	if ip.To4() != nil && bits == 96 {
+		return errors.Errorf("IPv4-mapped /96 is 0.0.0.0/0; use 0.0.0.0/0 to allow every IPv4 peer: %s", item)
+	}
+	return errors.Errorf("IPv4-embedded IPv6 prefix must be between 97 and 128: %s", item)
 }
 
 func (ps *ProxyServer) GetSQLAddrs() ([]string, error) {

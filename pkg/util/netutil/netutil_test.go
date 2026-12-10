@@ -94,6 +94,19 @@ func TestContainIP(t *testing.T) {
 	}
 }
 
+func TestNetAddr2IPLinkLocalZone(t *testing.T) {
+	addr := &net.TCPAddr{IP: net.ParseIP("fe80::1234"), Port: 4000, Zone: "en0"}
+	ip, err := NetAddr2IP(addr)
+	require.NoError(t, err)
+	require.True(t, ip.Equal(net.ParseIP("fe80::1234")))
+
+	_, cidr, err := net.ParseCIDR("fe80::/10")
+	require.NoError(t, err)
+	ok, err := CIDRContainsIP([]*net.IPNet{cidr}, ip)
+	require.NoError(t, err)
+	require.True(t, ok)
+}
+
 func TestIsPrivate(t *testing.T) {
 	tests := []struct {
 		ip      string

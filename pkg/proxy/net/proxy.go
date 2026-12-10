@@ -10,6 +10,8 @@ import (
 
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/pkg/proxy/proxyprotocol"
+	"github.com/pingcap/tiproxy/pkg/util/netutil"
+	"go.uber.org/zap"
 )
 
 func (p *packetIO) EnableProxyClient(proxy *proxyprotocol.Proxy) {
@@ -17,7 +19,7 @@ func (p *packetIO) EnableProxyClient(proxy *proxyprotocol.Proxy) {
 }
 
 func (p *packetIO) EnableProxyServer() {
-	p.readWriter = newProxyServer(p.readWriter)
+	p.readWriter = newProxyServer(p.readWriter, p.proxyNetworks, p.logger)
 }
 
 // Proxy returned parsed proxy header from clients if any.
@@ -29,6 +31,8 @@ var _ packetReadWriter = (*proxyReadWriter)(nil)
 
 type proxyReadWriter struct {
 	packetReadWriter
+	logger      *zap.Logger
+	allowedNets []*net.IPNet
 	proxyInited atomic.Bool
 	proxy       *proxyprotocol.Proxy
 	addr        net.Addr
@@ -44,9 +48,11 @@ func newProxyClient(rw packetReadWriter, proxy *proxyprotocol.Proxy) *proxyReadW
 	return prw
 }
 
-func newProxyServer(rw packetReadWriter) *proxyReadWriter {
+func newProxyServer(rw packetReadWriter, allowedNets []*net.IPNet, lg *zap.Logger) *proxyReadWriter {
 	prw := &proxyReadWriter{
 		packetReadWriter: rw,
+		logger:           lg,
+		allowedNets:      allowedNets,
 		client:           false,
 	}
 	return prw
@@ -69,6 +75,15 @@ func (prw *proxyReadWriter) readProxy() error {
 			return errors.Wrap(err, ErrReadConn)
 		}
 		if bytes.Equal(header[:], proxyprotocol.MagicV2[:4]) {
+			// The address inside the header is unauthenticated. Rejecting here also keeps
+			// the PROXY magic from being read later as a MySQL packet length.
+			if !prw.headerFromTrustedPeer() {
+				if prw.logger != nil {
+					prw.logger.Warn("reject PROXY protocol header from untrusted peer",
+						zap.Stringer("peer", prw.ProxyAddr()))
+				}
+				return errors.Wrap(ErrUntrustedProxyProtocol, ErrReadConn)
+			}
 			proxyHeader, err := prw.parseProxyV2()
 			if err != nil {
 				return errors.Wrap(err, ErrReadConn)
@@ -121,6 +136,18 @@ func (prw *proxyReadWriter) DirectWrite(p []byte) (n int, err error) {
 		return 0, err
 	}
 	return prw.packetReadWriter.DirectWrite(p)
+}
+
+func (prw *proxyReadWriter) headerFromTrustedPeer() bool {
+	if len(prw.allowedNets) == 0 {
+		return true
+	}
+	ip, err := netutil.NetAddr2IP(prw.ProxyAddr())
+	if err != nil {
+		return false
+	}
+	ok, err := netutil.CIDRContainsIP(prw.allowedNets, ip)
+	return err == nil && ok
 }
 
 func (prw *proxyReadWriter) parseProxyV2() (*proxyprotocol.Proxy, error) {

@@ -302,10 +302,13 @@ type packetIO struct {
 	limitReader    io.LimitedReader // reuse memory to reduce allocation
 	logger         *zap.Logger
 	remoteAddr     net.Addr
-	wrap           error
-	header         [4]byte // reuse memory to reduce allocation
-	inPackets      uint64
-	outPackets     uint64
+	// proxyNetworks limits which real peers may send a PROXY header.
+	// Nil or empty accepts a header from any peer.
+	proxyNetworks []*net.IPNet
+	wrap          error
+	header        [4]byte // reuse memory to reduce allocation
+	inPackets     uint64
+	outPackets    uint64
 }
 
 func NewPacketIO(conn net.Conn, lg *zap.Logger, bufferSize int, opts ...PacketIOption) *packetIO {
