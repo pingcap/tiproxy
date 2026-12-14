@@ -126,7 +126,7 @@ redact-info-log = true
 #   key = "k.pem"
 #   auto-certs = true # mostly used by tests. It will generate certs if no cert/key is specified.
 # 	rsa-key-size = 4096 # generated RSA keysize if auto-certs is enabled.
-# 	autocert-expire-duration = "72h" # default expire duration for auto certs.
+# 	autocert-expire-duration = "72h" # lifetime of generated certs. Unset means 90 days. Renewed 24h before expiry, or halfway when the lifetime is under 48h.
 #   skip-ca = true
 #   min-tls-version = "1.2" # minimum TLS version: 1.2 or 1.3
 # client object:

@@ -317,6 +317,7 @@ func TestAutoCerts(t *testing.T) {
 	require.NotNil(t, tcfg)
 	cert1 := ci.cert.Load()
 	expire1 := ci.getExpireTime()
+	require.WithinDuration(t, expire1.Add(-recreateAutoCertAdvance), time.Unix(ci.autoCertExp.Load(), 0), time.Second)
 	require.True(t, ci.autoCertExp.Load() < expire1.Unix())
 
 	// The cert will not be recreated now.
@@ -335,6 +336,97 @@ func TestAutoCerts(t *testing.T) {
 	require.NoError(t, err)
 	expire3 := ci.getExpireTime()
 	require.NotEqual(t, expire1, expire3)
+	require.WithinDuration(t, expire3.Add(-recreateAutoCertAdvance), time.Unix(ci.autoCertExp.Load(), 0), time.Second)
+}
+
+func TestAutoCertExpireDuration(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	tests := []struct {
+		name     string
+		raw      string
+		lifetime time.Duration
+		lead     time.Duration
+	}{
+		{name: "configured", raw: (72 * time.Hour).String(), lifetime: 72 * time.Hour, lead: recreateAutoCertAdvance},
+		{name: "unset", raw: "", lifetime: DefaultCertExpiration, lead: recreateAutoCertAdvance},
+		{name: "short", raw: time.Hour.String(), lifetime: time.Hour, lead: 30 * time.Minute},
+		{name: "just over 24h", raw: (24*time.Hour + time.Second).String(), lifetime: 24*time.Hour + time.Second, lead: (24*time.Hour + time.Second) / 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ci := NewCert(true)
+			ci.SetConfig(config.TLSConfig{
+				AutoCerts:          true,
+				RSAKeySize:         1024,
+				AutoExpireDuration: tc.raw,
+			})
+			before := time.Now()
+			_, err := ci.Reload(lg)
+			require.NoError(t, err)
+			after := time.Now()
+
+			expire := ci.getExpireTime()
+			require.WithinDuration(t, before.Add(tc.lifetime), expire, after.Sub(before)+time.Second)
+			renewAt := time.Unix(ci.autoCertExp.Load(), 0)
+			require.WithinDuration(t, expire.Add(-tc.lead), renewAt, time.Second)
+			require.True(t, renewAt.Before(expire))
+			require.True(t, renewAt.After(before))
+
+			cert := ci.cert.Load()
+			_, err = ci.Reload(lg)
+			require.NoError(t, err)
+			require.Equal(t, cert, ci.cert.Load())
+		})
+	}
+}
+
+func TestAutoCertRecreateWhenExpired(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	ci := NewCert(true)
+	ci.SetConfig(config.TLSConfig{
+		AutoCerts:          true,
+		RSAKeySize:         1024,
+		AutoExpireDuration: (2 * time.Second).String(),
+	})
+	_, err := ci.Reload(lg)
+	require.NoError(t, err)
+	expired := ci.cert.Load()
+	if d := time.Until(ci.getExpireTime()); d > 0 {
+		time.Sleep(d + 20*time.Millisecond)
+	}
+	require.False(t, ci.getExpireTime().After(time.Now()))
+
+	// A stale deadline must not keep the expired certificate in use.
+	ci.autoCertExp.Store(time.Now().Add(DefaultCertExpiration).Unix())
+	_, err = ci.Reload(lg)
+	require.NoError(t, err)
+	require.NotEqual(t, expired, ci.cert.Load())
+	expire := ci.getExpireTime()
+	require.True(t, expire.After(time.Now()))
+	require.WithinDuration(t, expire.Add(-time.Second), time.Unix(ci.autoCertExp.Load(), 0), time.Second)
+}
+
+func TestAutoCertBadExpireDuration(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	ci := NewCert(true)
+	ci.SetConfig(config.TLSConfig{
+		AutoCerts:          true,
+		RSAKeySize:         1024,
+		AutoExpireDuration: time.Hour.String(),
+	})
+	_, err := ci.Reload(lg)
+	require.NoError(t, err)
+	cert := ci.cert.Load()
+	ci.autoCertExp.Store(time.Now().Add(-time.Minute).Unix())
+	deadline := ci.autoCertExp.Load()
+
+	for _, raw := range []string{"30d", "0s", "-1h"} {
+		ci.cfg.Load().AutoExpireDuration = raw
+		_, err = ci.Reload(lg)
+		require.ErrorIs(t, err, config.ErrInvalidConfigValue)
+		require.Equal(t, cert, ci.cert.Load())
+		require.Equal(t, deadline, ci.autoCertExp.Load())
+	}
 }
 
 func TestSetConfig(t *testing.T) {

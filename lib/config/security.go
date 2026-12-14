@@ -6,6 +6,7 @@ package config
 import (
 	"crypto/tls"
 	"strings"
+	"time"
 
 	"github.com/pingcap/tiproxy/lib/util/errors"
 )
@@ -64,7 +65,34 @@ func (s *Security) Check() error {
 			return errors.Wrapf(ErrInvalidConfigValue, "invalid %s %q, must be 1.2 or 1.3", field.name, field.ver)
 		}
 	}
+	expireFields := []struct {
+		name string
+		raw  string
+	}{
+		{"security.server-tls.autocert-expire-duration", s.ServerSQLTLS.AutoExpireDuration},
+		{"security.server-http-tls.autocert-expire-duration", s.ServerHTTPTLS.AutoExpireDuration},
+		{"security.cluster-tls.autocert-expire-duration", s.ClusterTLS.AutoExpireDuration},
+		{"security.sql-tls.autocert-expire-duration", s.SQLTLS.AutoExpireDuration},
+	}
+	for _, field := range expireFields {
+		if _, err := ParseAutoExpireDuration(field.raw); err != nil {
+			return errors.Wrapf(err, "invalid %s", field.name)
+		}
+	}
 	return nil
+}
+
+// ParseAutoExpireDuration parses autocert-expire-duration.
+// An empty value returns 0, which means the 90-day default.
+func ParseAutoExpireDuration(raw string) (time.Duration, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	dur, err := time.ParseDuration(raw)
+	if err != nil || dur <= 0 {
+		return 0, errors.Wrapf(ErrInvalidConfigValue, "invalid autocert-expire-duration %q, must be a positive duration such as 72h", raw)
+	}
+	return dur, nil
 }
 
 // ParseMinTLSVersion maps a configured minimum TLS version to a crypto/tls constant.
