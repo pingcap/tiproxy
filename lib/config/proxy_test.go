@@ -82,7 +82,7 @@ var testProxyConfig = Config{
 		SQLTLS: TLSConfig{
 			CA:                 "a",
 			RSAKeySize:         0,
-			AutoExpireDuration: "1y",
+			AutoExpireDuration: "72h",
 			SkipCA:             true,
 			Cert:               "b",
 			Key:                "c",
@@ -466,6 +466,30 @@ func TestProxyCheck(t *testing.T) {
 				c.Security.ServerHTTPTLS.MinTLSVersion = "v1.2"
 				c.Security.ClusterTLS.MinTLSVersion = "TLSv1.3"
 				c.Security.SQLTLS.MinTLSVersion = ""
+			},
+			post: func(*testing.T, *Config) {},
+		},
+		{
+			pre: func(t *testing.T, c *Config) {
+				c.Security.SQLTLS.AutoExpireDuration = "30d"
+			},
+			err: ErrInvalidConfigValue,
+		},
+		{
+			pre: func(t *testing.T, c *Config) {
+				c.Security.ServerSQLTLS.AutoExpireDuration = "0s"
+			},
+			err: ErrInvalidConfigValue,
+		},
+		{
+			pre: func(t *testing.T, c *Config) {
+				c.Security.ServerHTTPTLS.AutoExpireDuration = "-1h"
+			},
+			err: ErrInvalidConfigValue,
+		},
+		{
+			pre: func(t *testing.T, c *Config) {
+				c.Security.ClusterTLS.AutoExpireDuration = "24h"
 			},
 			post: func(*testing.T, *Config) {},
 		},

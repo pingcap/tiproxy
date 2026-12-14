@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	// Recreate the auto certs one hour before it expires.
+	// Recreate auto certs this long before they expire.
 	// It should be longer than defaultRetryInterval.
 	recreateAutoCertAdvance = 24 * time.Hour
 )
@@ -168,15 +168,14 @@ func (ci *CertInfo) buildServerConfig(lg *zap.Logger) (*tls.Config, error) {
 	}
 
 	var certPEM, keyPEM []byte
+	var lifetime time.Duration
 	if autoCerts {
-		now := time.Now()
-		if time.Unix(ci.autoCertExp.Load(), 0).Before(now) {
-			dur, err := time.ParseDuration(cfg.AutoExpireDuration)
+		if ci.autoCertDue(time.Now()) {
+			lifetime, err = autoCertLifetime(cfg.AutoExpireDuration)
 			if err != nil {
-				dur = DefaultCertExpiration
+				return nil, err
 			}
-			ci.autoCertExp.Store(now.Add(DefaultCertExpiration - recreateAutoCertAdvance).Unix())
-			certPEM, keyPEM, _, err = createTempTLS(cfg.RSAKeySize, dur, "")
+			certPEM, keyPEM, _, err = createTempTLS(cfg.RSAKeySize, lifetime, "")
 			if err != nil {
 				return nil, err
 			}
@@ -198,6 +197,13 @@ func (ci *CertInfo) buildServerConfig(lg *zap.Logger) (*tls.Config, error) {
 			return nil, errors.WithStack(err)
 		}
 		ci.cert.Store(&cert)
+		// Deadline follows the cert just stored. A failed generation leaves the
+		// previous deadline, so the next reload retries. Renew 24h before
+		// expiry, or halfway when the lifetime is under 48h.
+		if lifetime > 0 {
+			lead := min(recreateAutoCertAdvance, lifetime/2)
+			ci.autoCertExp.Store(ci.getExpireTime().Add(-lead).Unix())
+		}
 	}
 
 	if !cfg.HasCA() {
@@ -286,6 +292,25 @@ func (ci *CertInfo) buildClientConfig(lg *zap.Logger) (*tls.Config, error) {
 	ci.cert.Store(&cert)
 
 	return tcfg, nil
+}
+
+func autoCertLifetime(raw string) (time.Duration, error) {
+	dur, err := config.ParseAutoExpireDuration(raw)
+	if dur == 0 && err == nil {
+		dur = DefaultCertExpiration
+	}
+	return dur, err
+}
+
+// autoCertDue reports whether the in-memory certificate must be rotated.
+// autoCertExp is an in-process hint. Also treat a certificate that is already
+// past NotAfter as due, so a stale hint cannot keep an expired cert in use.
+func (ci *CertInfo) autoCertDue(now time.Time) bool {
+	if time.Unix(ci.autoCertExp.Load(), 0).Before(now) {
+		return true
+	}
+	expire := ci.getExpireTime()
+	return !expire.IsZero() && !expire.After(now)
 }
 
 func (ci *CertInfo) getExpireTime() time.Time {
