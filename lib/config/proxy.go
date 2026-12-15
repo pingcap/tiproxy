@@ -40,12 +40,6 @@ type Config struct {
 	EnableTrafficReplay bool                  `yaml:"enable-traffic-replay" toml:"enable-traffic-replay" json:"enable-traffic-replay" reloadable:"true"`
 }
 
-// TrafficReplay limits where capture and replay may read and write.
-// API and command paths stay absolute and must fall under one of AllowedDirs.
-type TrafficReplay struct {
-	AllowedDirs []string `yaml:"allowed-dirs,omitempty" toml:"allowed-dirs,omitempty" json:"allowed-dirs,omitempty" reloadable:"true"`
-}
-
 type KeepAlive struct {
 	Enabled bool `yaml:"enabled" toml:"enabled" json:"enabled" reloadable:"true"`
 	// Idle, Cnt, and Intvl work only when the connection is idle. User packets interrupt keep-alive.
@@ -256,33 +250,6 @@ func (cfg *Config) Check() error {
 		return errors.Wrapf(ErrInvalidConfigValue, "ha.garp-refresh-count must be greater than or equal to 0")
 	}
 
-	return nil
-}
-
-// Normalize makes each allowed directory a clean absolute path.
-// A relative entry is joined onto workdir. An empty list allows no traffic path.
-func (r *TrafficReplay) Normalize(workdir string) error {
-	if len(r.AllowedDirs) == 0 {
-		return nil
-	}
-	dirs := make([]string, 0, len(r.AllowedDirs))
-	for _, dir := range r.AllowedDirs {
-		dir = strings.TrimSpace(dir)
-		if dir == "" {
-			continue
-		}
-		if strings.Contains(dir, ":") {
-			return errors.Wrapf(ErrInvalidConfigValue, "traffic-replay.allowed-dirs must be local directories")
-		}
-		if !filepath.IsAbs(dir) {
-			if workdir == "" {
-				return errors.Wrapf(ErrInvalidConfigValue, "traffic-replay.allowed-dirs must be absolute")
-			}
-			dir = filepath.Join(workdir, dir)
-		}
-		dirs = append(dirs, filepath.Clean(dir))
-	}
-	r.AllowedDirs = dirs
 	return nil
 }
 

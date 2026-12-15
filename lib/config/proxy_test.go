@@ -112,24 +112,6 @@ func TestDefaultHighMemoryUsageRejectThreshold(t *testing.T) {
 	require.Equal(t, 0.8, cfg.Proxy.HighMemoryUsageRejectThreshold)
 }
 
-func TestTrafficReplayAllowedDirs(t *testing.T) {
-	cfg := NewConfig()
-	require.False(t, cfg.EnableTrafficReplay)
-	require.NoError(t, cfg.Check())
-	require.Empty(t, cfg.TrafficReplay.AllowedDirs)
-
-	cfg.TrafficReplay.AllowedDirs = []string{" captures ", "/data/replay", ""}
-	require.NoError(t, cfg.Check())
-	require.Equal(t, []string{filepath.Join(cfg.Workdir, "captures"), "/data/replay"}, cfg.TrafficReplay.AllowedDirs)
-
-	cfg.TrafficReplay.AllowedDirs = []string{"s3://bucket/prefix"}
-	require.Error(t, cfg.Check())
-
-	cloned := cfg.Clone()
-	cloned.TrafficReplay.AllowedDirs[0] = "changed"
-	require.NotEqual(t, cfg.TrafficReplay.AllowedDirs[0], cloned.TrafficReplay.AllowedDirs[0])
-}
-
 func TestProxyConfig(t *testing.T) {
 	data1, err := testProxyConfig.ToBytes()
 	require.NoError(t, err)

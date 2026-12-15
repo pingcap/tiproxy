@@ -11,7 +11,7 @@ import (
 	"github.com/pingcap/tiproxy/lib/util/errors"
 )
 
-// ErrTrafficPath is returned to callers of the admin traffic API and the replayer.
+// ErrTrafficPath is returned for an admin traffic API path outside the allowlist.
 // The message stays generic so a rejected path cannot be used as a filesystem oracle.
 var ErrTrafficPath = errors.New("traffic path must be an absolute path under traffic-replay.allowed-dirs")
 

@@ -9,9 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -42,7 +40,7 @@ func main() {
 	rootCmd.SetErr(os.Stderr)
 
 	addr := rootCmd.PersistentFlags().String("addr", "127.0.0.1:4000", "the downstream address to connect to")
-	input := rootCmd.PersistentFlags().String("input", "", "absolute directory for traffic files; must be under one of --allowed-dirs")
+	input := rootCmd.PersistentFlags().String("input", "", "directory for traffic files")
 	speed := rootCmd.PersistentFlags().Float64("speed", 1, "replay speed")
 	username := rootCmd.PersistentFlags().String("username", "root", "the username to connect to TiDB for replay")
 	password := rootCmd.PersistentFlags().String("password", "", "the password to connect to TiDB for replay")
@@ -56,12 +54,11 @@ func main() {
 	pprofAddr := rootCmd.PersistentFlags().String("pprof-addr", "", "the address to listen on for pprof, e.g. localhost:6060. By default pprof is disabled.")
 	psCloseStrategy := rootCmd.PersistentFlags().String("ps-close", "directed", "the strategy to close prepared statements. Supported values: directed (close when the original prepared statement closed), always (close the prepared statement right after it's executed), never (never close prepared statements). Default is directed.")
 	dryRun := rootCmd.PersistentFlags().Bool("dry-run", false, "dry run, don't connect to TiDB")
-	checkPointFilePath := rootCmd.PersistentFlags().String("checkpoint-path", "", "absolute file path for the replay checkpoint. If the file exists and is not empty, replay resumes from it. The path must be under one of --allowed-dirs.")
+	checkPointFilePath := rootCmd.PersistentFlags().String("checkpoint-path", "", "the file path to store replay checkpoint information. If the file exists and not empty, the internal state will be loaded from the file to resume replaying.")
 	dynamicInput := rootCmd.PersistentFlags().Bool("dynamic-input", false, "enable dynamic input mode, which watches the input directory for new traffic folders and replays them automatically.")
 	replayerCount := rootCmd.PersistentFlags().Uint64("replayer-count", 1, "the total number of replayer instances running concurrently. Used only when dynamic-input is enabled.")
 	replayerIndex := rootCmd.PersistentFlags().Uint64("replayer-index", 0, "the index of this replayer instance. Used only when dynamic-input is enabled.")
-	outputPath := rootCmd.PersistentFlags().String("output-path", "", "absolute file path for replayed SQL. Empty means do not write it. The path must be under one of --allowed-dirs.")
-	allowedDirs := rootCmd.PersistentFlags().StringSlice("allowed-dirs", nil, "absolute local directories; input, checkpoint-path, and output-path must be under one of them")
+	outputPath := rootCmd.PersistentFlags().String("output-path", "", "the file path to store replayed sql. Empty indicates do not output replayed sql.")
 	serviceMode := rootCmd.PersistentFlags().Bool("service-mode", false, "run replayer in service mode")
 	logLevel := rootCmd.PersistentFlags().String("log-level", "info", "the log level: debug, info, warn, error, dpanic, panic, fatal")
 	startTime := rootCmd.PersistentFlags().Time("start-time", time.Now(), []string{time.RFC3339, time.RFC3339Nano}, "the time to start the replay. Format is RFC3339. Default is the current time.")
@@ -87,33 +84,6 @@ func main() {
 				Addr: *pprofAddr,
 			},
 			EnableTrafficReplay: true,
-		}
-		cfg.TrafficReplay.AllowedDirs = *allowedDirs
-		if err := cfg.TrafficReplay.Normalize(""); err != nil {
-			return err
-		}
-		var inputPath, checkpointPath, resolvedOutput string
-		if !*serviceMode {
-			var err error
-			inputPath, err = api.ResolveTrafficInputs(cfg.TrafficReplay.AllowedDirs, *input)
-			if err != nil {
-				return err
-			}
-			checkpointPath, err = api.ResolveTrafficPath(cfg.TrafficReplay.AllowedDirs, *checkPointFilePath)
-			if err != nil {
-				return err
-			}
-			resolvedOutput, err = api.ResolveTrafficPath(cfg.TrafficReplay.AllowedDirs, *outputPath)
-			if err != nil {
-				return err
-			}
-			if *dynamicInput && inputPath != "" {
-				for _, part := range strings.Split(inputPath, ",") {
-					if err = api.TrafficPathAllowed(cfg.TrafficReplay.AllowedDirs, filepath.Dir(part)); err != nil {
-						return err
-					}
-				}
-			}
 		}
 		cfg.Security.RedactInfoLog = redactLog
 		lgMgr, lg, err := logger.NewLoggerManager(&cfg.Log)
@@ -182,7 +152,7 @@ func main() {
 		} else {
 			// start replay
 			replayCfg := replay.ReplayConfig{
-				Input:                  inputPath,
+				Input:                  *input,
 				Speed:                  *speed,
 				Username:               *username,
 				Password:               *password,
@@ -195,11 +165,11 @@ func main() {
 				BufSize:                *bufSize,
 				PSCloseStrategy:        replaycmd.PSCloseStrategy(*psCloseStrategy),
 				DryRun:                 *dryRun,
-				CheckPointFilePath:     checkpointPath,
+				CheckPointFilePath:     *checkPointFilePath,
 				DynamicInput:           *dynamicInput,
 				ReplayerCount:          *replayerCount,
 				ReplayerIndex:          *replayerIndex,
-				OutputPath:             resolvedOutput,
+				OutputPath:             *outputPath,
 				FilterCommandWithRetry: *filterCommandWithRetry,
 				UserAllowlist:          *userAllowlist,
 				WaitOnEOF:              *waitOnEOF,
