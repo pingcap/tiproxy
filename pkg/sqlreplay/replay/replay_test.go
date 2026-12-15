@@ -917,11 +917,43 @@ func TestGetDirForInput(t *testing.T) {
 			input:    "s3://bucket/prefix-xyz/subdir",
 			expected: "s3://bucket/prefix-xyz",
 		},
+		{
+			input:    "/data/replay/%2e%2e/%2e%2e/etc",
+			expected: "/data/replay/%2e%2e/%2e%2e",
+		},
+		{
+			input:    "/data/replay/%2e%2e%2f%2e%2e%2fetc",
+			expected: "/data/replay",
+		},
+		{
+			input:    "/data/replay/job?extra",
+			expected: "/data/replay",
+		},
+		{
+			input:    "/data/replay/job#frag",
+			expected: "/data/replay",
+		},
+		{
+			input:    "/data/replay/my dir/job",
+			expected: "/data/replay/my dir",
+		},
+		{
+			input:    "/data/replay/10.0.0.1:4000/job",
+			expected: "/data/replay/10.0.0.1:4000",
+		},
+		{
+			input:    "file:/tmp/traffic/job",
+			expected: "file:/tmp/traffic",
+		},
+		{
+			input:    "file:///tmp/traffic/job",
+			expected: "file:///tmp/traffic",
+		},
 	}
 
 	for i, tt := range tests {
 		t.Run(fmt.Sprintf("case %d", i), func(t *testing.T) {
-			result, err := getDirForInput(tt.input)
+			result, err := DirForInput(tt.input)
 			require.NoError(t, err)
 			require.Equal(t, tt.expected, result)
 		})

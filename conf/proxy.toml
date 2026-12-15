@@ -1,5 +1,13 @@
 # workdir = "./work"
 
+# Capture and replay stay off until an operator enables them.
+# enable-traffic-replay = false
+
+# [traffic-replay]
+# Absolute local directories. Capture output, replay input, checkpointpath, and outputpath
+# must be absolute paths under one of these directories.
+# allowed-dirs = ["/var/lib/tiproxy/traffic", "/data/replay"]
+
 [proxy]
 # addr = "0.0.0.0:6000"
 # advertise-addr = ""

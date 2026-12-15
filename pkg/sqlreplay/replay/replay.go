@@ -479,11 +479,11 @@ func (r *replay) constructStaticDecoder(ctx context.Context, readers []cmd.LineR
 func (r *replay) constructDynamicDecoder(ctx context.Context) (decoder, error) {
 	decoder := newMergeDecoder()
 
-	parsedURL, err := url.Parse(r.cfg.Input)
+	pathPrefix, err := dynamicInputPrefix(r.cfg.Input)
 	if err != nil {
 		return nil, err
 	}
-	watcher := store.NewDirWatcher(r.lg.Named("dir_watcher"), strings.TrimLeft(parsedURL.Path, "/"), func(filename string) error {
+	watcher := store.NewDirWatcher(r.lg.Named("dir_watcher"), pathPrefix, func(filename string) error {
 		h := fnv.New64a()
 		// error is never returned for Hash
 		_, _ = h.Write([]byte(filename))
@@ -510,13 +510,8 @@ func (r *replay) constructDynamicDecoder(ctx context.Context) (decoder, error) {
 		}
 
 		r.lg.Info("dir watcher found new directory", zap.String("dir", filename), zap.Time("filter_time", filterTime))
-		// We'll need to setup a new storage, because the `r.storages[0]` has a wrong path
-		url, err := url.Parse(r.cfg.Input)
-		if err != nil {
-			return err
-		}
-		url.Path = filename
-		s, err := store.NewStorage(url.String())
+		// The initial storage points at the parent. Open the watched directory itself.
+		s, err := openWatchedDir(r.cfg.Input, filename)
 		if err != nil {
 			return err
 		}
@@ -879,11 +874,56 @@ func (r *replay) Close() {
 	r.Stop(errors.New("shutting down"), false)
 }
 
-func getDirForInput(input string) (string, error) {
+// isLocalInput reports whether input is a filesystem path.
+// An absolute path is always local, so a colon in a directory name is not a scheme.
+// A URL that fails to parse is not local: http://host/a%zz must stay an invalid URL.
+// file:/tmp and s3://bucket keep the URL parser.
+func isLocalInput(input string) bool {
+	if strings.HasPrefix(input, "/") {
+		return true
+	}
+	u, err := url.Parse(input)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == ""
+}
+
+// DirForInput returns the directory dynamic replay reads for one input.
+// Object-store URLs keep their scheme and query; only the object path moves up one level.
+// A local path stays lexical. url.Parse would decode %2e%2e and split on '?' or '#',
+// opening a different directory from the path the caller checked.
+func DirForInput(input string) (string, error) {
+	if isLocalInput(input) {
+		return filepath.Dir(input), nil
+	}
 	parsedURL, err := url.Parse(input)
 	if err != nil {
 		return "", err
 	}
 	parsedURL.Path = filepath.Dir(parsedURL.Path)
 	return parsedURL.String(), nil
+}
+
+func dynamicInputPrefix(input string) (string, error) {
+	if isLocalInput(input) {
+		return strings.TrimLeft(input, "/"), nil
+	}
+	parsedURL, err := url.Parse(input)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimLeft(parsedURL.Path, "/"), nil
+}
+
+func openWatchedDir(input, filename string) (storeapi.Storage, error) {
+	if isLocalInput(input) {
+		return store.NewStorage(filename)
+	}
+	parsedURL, err := url.Parse(input)
+	if err != nil {
+		return nil, err
+	}
+	parsedURL.Path = filename
+	return store.NewStorage(parsedURL.String())
 }

@@ -106,7 +106,7 @@ func (cfg *ReplayConfig) Validate() ([]storeapi.Storage, error) {
 		rawInput := input
 		var inputStorage storeapi.Storage
 		if cfg.DynamicInput {
-			input, err = getDirForInput(input)
+			input, err = DirForInput(input)
 			if err != nil {
 				closeStorages(storages)
 				return nil, errors.Wrapf(publicStorageErr(err), "invalid input url %s", RedactStorageList(rawInput))

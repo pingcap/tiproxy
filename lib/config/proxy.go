@@ -36,6 +36,7 @@ type Config struct {
 	Labels              map[string]string     `yaml:"labels,omitempty" toml:"labels,omitempty" json:"labels,omitempty" reloadable:"true"`
 	HA                  HA                    `yaml:"ha,omitempty" toml:"ha,omitempty" json:"ha,omitempty"`
 	Metering            config.MeteringConfig `yaml:"metering,omitempty" toml:"metering,omitempty" json:"metering,omitempty" reloadable:"false"`
+	TrafficReplay       TrafficReplay         `yaml:"traffic-replay,omitempty" toml:"traffic-replay,omitempty" json:"traffic-replay,omitempty"`
 	EnableTrafficReplay bool                  `yaml:"enable-traffic-replay" toml:"enable-traffic-replay" json:"enable-traffic-replay" reloadable:"true"`
 }
 
@@ -187,7 +188,8 @@ func NewConfig() *Config {
 	cfg.HA.GARPBurstCount = 5
 	cfg.HA.GARPRefreshCount = 30
 
-	cfg.EnableTrafficReplay = true
+	// Capture and replay stay off until an operator enables them.
+	cfg.EnableTrafficReplay = false
 
 	return &cfg
 }
@@ -199,6 +201,7 @@ func (cfg *Config) Clone() *Config {
 	newCfg.Proxy.ProxyProtocolNetworks = slices.Clone(cfg.Proxy.ProxyProtocolNetworks)
 	newCfg.Proxy.BackendClusters = slices.Clone(cfg.Proxy.BackendClusters)
 	newCfg.Proxy.FailBackendList = slices.Clone(cfg.Proxy.FailBackendList)
+	newCfg.TrafficReplay.AllowedDirs = slices.Clone(cfg.TrafficReplay.AllowedDirs)
 	for i := range newCfg.Proxy.BackendClusters {
 		newCfg.Proxy.BackendClusters[i].NSServers = slices.Clone(newCfg.Proxy.BackendClusters[i].NSServers)
 	}
@@ -212,6 +215,9 @@ func (cfg *Config) Check() error {
 			return errors.WithStack(err)
 		}
 		cfg.Workdir = filepath.Clean(filepath.Join(d, "work"))
+	}
+	if err := cfg.TrafficReplay.Normalize(cfg.Workdir); err != nil {
+		return err
 	}
 
 	switch cfg.Proxy.ProxyProtocol {
