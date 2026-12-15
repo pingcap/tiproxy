@@ -33,7 +33,8 @@ var _ Factor = (*FactorCPU)(nil)
 
 var (
 	cpuQueryExpr = metricsreader.QueryExpr{
-		PromQL:   `irate(process_cpu_seconds_total{%s="tidb"}[30s])/tidb_server_maxprocs`,
+		// Match by instance because TiDB-specific labels are absent from process metrics.
+		PromQL:   `irate(process_cpu_seconds_total{%s="tidb"}[30s])/on(instance) tidb_server_maxprocs`,
 		HasLabel: true,
 		Range:    1 * time.Minute,
 	}

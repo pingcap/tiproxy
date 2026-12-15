@@ -30,7 +30,8 @@ var _ Factor = (*FactorMemory)(nil)
 
 var (
 	memQueryExpr = metricsreader.QueryExpr{
-		PromQL:   `process_resident_memory_bytes{%s="tidb"}/tidb_server_memory_quota_bytes`,
+		// Match by instance because TiDB-specific labels are absent from process metrics.
+		PromQL:   `process_resident_memory_bytes{%s="tidb"}/on(instance) tidb_server_memory_quota_bytes`,
 		HasLabel: true,
 		Range:    1 * time.Minute,
 	}
