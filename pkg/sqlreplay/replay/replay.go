@@ -876,13 +876,17 @@ func (r *replay) Close() {
 
 // isLocalInput reports whether input is a filesystem path.
 // An absolute path is always local, so a colon in a directory name is not a scheme.
+// A URL that fails to parse is not local: http://host/a%zz must stay an invalid URL.
 // file:/tmp and s3://bucket keep the URL parser.
 func isLocalInput(input string) bool {
 	if strings.HasPrefix(input, "/") {
 		return true
 	}
 	u, err := url.Parse(input)
-	return err != nil || u.Scheme == ""
+	if err != nil {
+		return false
+	}
+	return u.Scheme == ""
 }
 
 // DirForInput returns the directory dynamic replay reads for one input.
