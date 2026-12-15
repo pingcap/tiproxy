@@ -27,3 +27,16 @@ func TestTrafficReplayAllowedDirs(t *testing.T) {
 	cloned.TrafficReplay.AllowedDirs[0] = "changed"
 	require.NotEqual(t, cfg.TrafficReplay.AllowedDirs[0], cloned.TrafficReplay.AllowedDirs[0])
 }
+
+func TestTrafficReplayRelativeAllowedDirIsAbsolute(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Workdir = "work"
+	cfg.TrafficReplay.AllowedDirs = []string{"captures"}
+	require.NoError(t, cfg.Check())
+	abs, err := filepath.Abs(filepath.Join("work", "captures"))
+	require.NoError(t, err)
+	require.Equal(t, []string{abs}, cfg.TrafficReplay.AllowedDirs)
+
+	require.NoError(t, cfg.Check())
+	require.Equal(t, []string{abs}, cfg.TrafficReplay.AllowedDirs)
+}

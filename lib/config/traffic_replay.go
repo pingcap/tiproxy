@@ -37,7 +37,13 @@ func (r *TrafficReplay) Normalize(workdir string) error {
 			}
 			dir = filepath.Join(workdir, dir)
 		}
-		dirs = append(dirs, filepath.Clean(dir))
+		// Join leaves a relative workdir relative. Store an absolute path so a later
+		// Check does not join workdir onto the result again, and so the API can use it.
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return errors.Wrapf(err, "traffic-replay.allowed-dirs %s", dir)
+		}
+		dirs = append(dirs, abs)
 	}
 	r.AllowedDirs = dirs
 	return nil

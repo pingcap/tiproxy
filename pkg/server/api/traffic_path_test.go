@@ -90,6 +90,14 @@ func TestResolveTrafficPath(t *testing.T) {
 	_, err = ResolveTrafficInputs(allowed, filepath.Join(first, "a")+",")
 	require.Error(t, err)
 
+	// A symlink target whose real path contains a comma must not become two inputs.
+	commaDir := filepath.Join(first, "a,", "nested")
+	require.NoError(t, os.MkdirAll(commaDir, 0o755))
+	commaLink := filepath.Join(first, "comma-link")
+	require.NoError(t, os.Symlink(commaDir, commaLink))
+	_, err = ResolveTrafficInputs(allowed, commaLink)
+	require.Error(t, err)
+
 	empty, err := ResolveTrafficPath(allowed, "  ")
 	require.NoError(t, err)
 	require.Empty(t, empty)

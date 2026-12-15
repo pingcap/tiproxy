@@ -58,6 +58,11 @@ func ResolveTrafficInputs(allowed []string, raw string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		// Replay splits Input on ",". A symlink target whose real path contains a comma
+		// would be opened as several paths, and those extra paths are not checked again.
+		if strings.Contains(path, ",") {
+			return "", ErrTrafficPath
+		}
 		resolved = append(resolved, path)
 	}
 	return strings.Join(resolved, ","), nil
