@@ -18,19 +18,17 @@ var ErrTrafficPath = errors.New("traffic path must be an absolute path under tra
 // ResolveTrafficPath checks one absolute path against allowed directories.
 // An empty field is left empty. The returned path is absolute and symlink-resolved,
 // and it stays inside at least one allowed directory.
+// Object-store URLs are rejected here because they are not absolute filesystem paths.
 func ResolveTrafficPath(allowed []string, raw string) (string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return "", nil
 	}
 	raw = strings.TrimSpace(raw)
-	if strings.ContainsRune(raw, 0) || strings.Contains(raw, ":") || !filepath.IsAbs(raw) {
+	if strings.ContainsRune(raw, 0) || !filepath.IsAbs(raw) {
 		return "", ErrTrafficPath
 	}
 	cleaned := filepath.Clean(raw)
 	if !filepath.IsAbs(cleaned) {
-		return "", ErrTrafficPath
-	}
-	if err := withinAllowed(allowed, cleaned); err != nil {
 		return "", ErrTrafficPath
 	}
 	resolved, err := resolveExisting(cleaned)

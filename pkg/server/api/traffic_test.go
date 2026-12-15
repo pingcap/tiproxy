@@ -198,6 +198,48 @@ func TestTrafficPathRejected(t *testing.T) {
 	})
 }
 
+func TestTrafficDynamicInputStaysInAllowedDir(t *testing.T) {
+	server, doHTTP := createServer(t)
+	cfg := server.mgr.CfgMgr.GetConfig()
+	cfg.EnableTrafficReplay = true
+	root := t.TempDir()
+	cfg.TrafficReplay.AllowedDirs = []string{root}
+	mgr := server.mgr.ReplayJobMgr.(*mockReplayJobManager)
+
+	doHTTP(t, http.MethodPost, "/api/traffic/replay", httpOpts{
+		reader: cli.GetFormReader(map[string]string{
+			"input":        root,
+			"username":     "u1",
+			"dynamicinput": "true",
+			"dryrun":       "true",
+		}),
+		header: map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+	}, func(t *testing.T, r *http.Response) {
+		require.Equal(t, http.StatusBadRequest, r.StatusCode)
+		all, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.Equal(t, ErrTrafficPath.Error(), string(all))
+		require.Empty(t, mgr.curJob)
+	})
+
+	raw := filepath.Join(root, "10.0.0.1:4000", "job")
+	input, err := ResolveTrafficPath(cfg.TrafficReplay.AllowedDirs, raw)
+	require.NoError(t, err)
+	doHTTP(t, http.MethodPost, "/api/traffic/replay", httpOpts{
+		reader: cli.GetFormReader(map[string]string{
+			"input":        raw,
+			"username":     "u1",
+			"dynamicinput": "true",
+			"dryrun":       "true",
+		}),
+		header: map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+	}, func(t *testing.T, r *http.Response) {
+		require.Equal(t, http.StatusOK, r.StatusCode)
+		require.Equal(t, input, mgr.replayCfg.Input)
+		require.True(t, mgr.replayCfg.DynamicInput)
+	})
+}
+
 func cancelJob(t *testing.T, doHTTP doHTTPFunc) {
 	doHTTP(t, http.MethodPost, "/api/traffic/cancel", httpOpts{}, func(t *testing.T, r *http.Response) {
 		require.Equal(t, http.StatusOK, r.StatusCode)

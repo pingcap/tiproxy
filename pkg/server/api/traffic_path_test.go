@@ -6,8 +6,10 @@ package api
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/pingcap/tiproxy/pkg/sqlreplay/replay"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,6 +29,21 @@ func TestResolveTrafficPath(t *testing.T) {
 	got, err = ResolveTrafficPath(allowed, filepath.Join(first, "job", "..", "job", "out"))
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(realFirst, "job", "out"), got)
+
+	got, err = ResolveTrafficPath(allowed, filepath.Join(first, "10.0.0.1:4000", "job"))
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(realFirst, "10.0.0.1:4000", "job"), got)
+
+	// Percent-encoding, '?', and '#' stay lexical. Dynamic replay must not decode them into another directory.
+	for _, name := range []string{"%2e%2e/%2e%2e/etc", "job?extra", "job#frag", "my dir/job"} {
+		raw := filepath.Join(first, name)
+		got, err = ResolveTrafficPath(allowed, raw)
+		require.NoError(t, err, raw)
+		parent, err := replay.DirForInput(got)
+		require.NoError(t, err, raw)
+		require.NoError(t, TrafficPathAllowed(allowed, parent), raw)
+		require.True(t, strings.HasPrefix(parent, realFirst), "%s opened %s", raw, parent)
+	}
 
 	// The directory itself is a valid capture output. Dynamic replay must not walk above it.
 	got, err = ResolveTrafficPath(allowed, first)

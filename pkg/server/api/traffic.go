@@ -5,7 +5,6 @@ package api
 
 import (
 	"net/http"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -186,10 +185,15 @@ func (h *Server) TrafficReplay(c *gin.Context) {
 		}
 	}
 	cfg.WaitOnEOF = strings.EqualFold(c.PostForm("wait-on-eof"), "true")
-	// Dynamic replay walks one directory up from the input. That parent must stay inside an allowed directory.
+	// Dynamic replay reads DirForInput(input). That directory must stay inside an allowed directory.
 	if cfg.DynamicInput && cfg.Input != "" {
 		for _, part := range strings.Split(cfg.Input, ",") {
-			if err := TrafficPathAllowed(globalCfg.TrafficReplay.AllowedDirs, filepath.Dir(part)); err != nil {
+			parent, err := replay.DirForInput(part)
+			if err != nil {
+				h.rejectTrafficPath(c, "input", c.PostForm("input"), err)
+				return
+			}
+			if err := TrafficPathAllowed(globalCfg.TrafficReplay.AllowedDirs, parent); err != nil {
 				h.rejectTrafficPath(c, "input", c.PostForm("input"), err)
 				return
 			}
