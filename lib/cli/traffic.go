@@ -31,7 +31,7 @@ func GetTrafficCaptureCmd(ctx *Context) *cobra.Command {
 		Use:   "capture [flags]",
 		Short: "",
 	}
-	output := captureCmd.PersistentFlags().String("output", "", "output directory for traffic files")
+	output := captureCmd.PersistentFlags().String("output", "", "absolute output directory under traffic-replay.allowed-dirs")
 	duration := captureCmd.PersistentFlags().String("duration", "", "the duration of traffic capture")
 	encrypt := captureCmd.PersistentFlags().String("encryption-method", "", "the encryption method used for encrypting traffic files")
 	compress := captureCmd.PersistentFlags().Bool("compress", true, "whether compress the traffic files")
@@ -58,7 +58,7 @@ func GetTrafficReplayCmd(ctx *Context) *cobra.Command {
 		Use:   "replay [flags]",
 		Short: "",
 	}
-	input := replayCmd.PersistentFlags().String("input", "", "directory for traffic files")
+	input := replayCmd.PersistentFlags().String("input", "", "absolute traffic file directory under traffic-replay.allowed-dirs")
 	speed := replayCmd.PersistentFlags().Float64("speed", 1, "replay speed")
 	username := replayCmd.PersistentFlags().String("username", "", "the username to connect to TiDB for replay")
 	password := replayCmd.PersistentFlags().String("password", "", "the password to connect to TiDB for replay")

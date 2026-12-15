@@ -5,6 +5,7 @@ package api
 
 import (
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +33,12 @@ func (h *Server) TrafficCapture(c *gin.Context) {
 	}
 
 	cfg := capture.CaptureConfig{}
-	cfg.Output = c.PostForm("output")
+	output, err := ResolveTrafficPath(globalCfg.TrafficReplay.AllowedDirs, c.PostForm("output"))
+	if err != nil {
+		h.rejectTrafficPath(c, "output", c.PostForm("output"), err)
+		return
+	}
+	cfg.Output = output
 	if durationStr := c.PostForm("duration"); durationStr != "" {
 		duration, err := time.ParseDuration(durationStr)
 		if err != nil {
@@ -79,7 +85,12 @@ func (h *Server) TrafficReplay(c *gin.Context) {
 	}
 
 	cfg := replay.ReplayConfig{}
-	cfg.Input = c.PostForm("input")
+	input, err := ResolveTrafficInputs(globalCfg.TrafficReplay.AllowedDirs, c.PostForm("input"))
+	if err != nil {
+		h.rejectTrafficPath(c, "input", c.PostForm("input"), err)
+		return
+	}
+	cfg.Input = input
 	if speedStr := c.PostForm("speed"); speedStr != "" {
 		speed, err := strconv.ParseFloat(speedStr, 64)
 		if err != nil {
@@ -135,7 +146,12 @@ func (h *Server) TrafficReplay(c *gin.Context) {
 		cfg.PSCloseStrategy = cmd.PSCloseStrategyDirected
 	}
 
-	cfg.CheckPointFilePath = c.PostForm("checkpointpath")
+	checkpointPath, err := ResolveTrafficPath(globalCfg.TrafficReplay.AllowedDirs, c.PostForm("checkpointpath"))
+	if err != nil {
+		h.rejectTrafficPath(c, "checkpointpath", c.PostForm("checkpointpath"), err)
+		return
+	}
+	cfg.CheckPointFilePath = checkpointPath
 	cfg.DynamicInput = strings.EqualFold(c.PostForm("dynamicinput"), "true")
 	if replayerCountStr := c.PostForm("replayercount"); replayerCountStr != "" {
 		replayerCount, err := strconv.ParseUint(replayerCountStr, 10, 64)
@@ -153,7 +169,12 @@ func (h *Server) TrafficReplay(c *gin.Context) {
 		}
 		cfg.ReplayerIndex = replayerIndex
 	}
-	cfg.OutputPath = c.PostForm("outputpath")
+	outputPath, err := ResolveTrafficPath(globalCfg.TrafficReplay.AllowedDirs, c.PostForm("outputpath"))
+	if err != nil {
+		h.rejectTrafficPath(c, "outputpath", c.PostForm("outputpath"), err)
+		return
+	}
+	cfg.OutputPath = outputPath
 	cfg.Addr = c.PostForm("addr")
 	cfg.DryRun = strings.EqualFold(c.PostForm("dryrun"), "true")
 	cfg.FilterCommandWithRetry = strings.EqualFold(c.PostForm("filtercommandwithretry"), "true")
@@ -165,6 +186,15 @@ func (h *Server) TrafficReplay(c *gin.Context) {
 		}
 	}
 	cfg.WaitOnEOF = strings.EqualFold(c.PostForm("wait-on-eof"), "true")
+	// Dynamic replay walks one directory up from the input. That parent must stay inside an allowed directory.
+	if cfg.DynamicInput && cfg.Input != "" {
+		for _, part := range strings.Split(cfg.Input, ",") {
+			if err := TrafficPathAllowed(globalCfg.TrafficReplay.AllowedDirs, filepath.Dir(part)); err != nil {
+				h.rejectTrafficPath(c, "input", c.PostForm("input"), err)
+				return
+			}
+		}
+	}
 	h.lg.Info("request: traffic replay", zap.Any("cfg", cfg))
 
 	if err := h.mgr.ReplayJobMgr.StartReplay(cfg); err != nil {
@@ -174,6 +204,23 @@ func (h *Server) TrafficReplay(c *gin.Context) {
 	}
 	h.lg.Info("response: traffic replay")
 	c.String(http.StatusOK, "replay started")
+}
+
+func (h *Server) rejectTrafficPath(c *gin.Context, field, raw string, err error) {
+	h.lg.Warn("rejected traffic path",
+		zap.String("field", field),
+		zap.String("path", trafficPathForLog(raw)),
+		zap.Error(err),
+	)
+	c.String(http.StatusBadRequest, ErrTrafficPath.Error())
+}
+
+// trafficPathForLog keeps object-store URLs out of the log. Those URLs can carry keys.
+func trafficPathForLog(raw string) string {
+	if strings.Contains(raw, "://") || strings.Contains(raw, "@") || strings.Contains(raw, "?") {
+		return "(rejected url)"
+	}
+	return raw
 }
 
 func (h *Server) TrafficCancel(c *gin.Context) {
