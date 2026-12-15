@@ -1814,11 +1814,14 @@ func TestRouteAndRebalanceByPort(t *testing.T) {
 	bp := &mockBalancePolicy{}
 	tester := newRouterTester(t, bp)
 	tester.router.matchType = MatchPort
+	// Start with a 10/0 distribution; an even distribution would skip rebalancing.
 	bp.backendToRoute = func(backends []policy.BackendCtx) policy.BackendCtx {
-		if len(backends) == 0 {
-			return nil
+		for _, backend := range backends {
+			if backend.ID() == "1" {
+				return backend
+			}
 		}
-		return backends[0]
+		return nil
 	}
 	bp.backendsToBalance = func(backends []policy.BackendCtx) (from policy.BackendCtx, to policy.BackendCtx, balanceCount float64, reason string, logFields []zapcore.Field) {
 		if len(backends) < 2 {
