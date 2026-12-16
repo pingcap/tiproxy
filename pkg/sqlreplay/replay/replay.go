@@ -70,6 +70,7 @@ var (
 	// chanBufForEachDecoder is the buffer size for each reader's channel. If it's set to -1,
 	// it'll use synchronized implementation for each reader.
 	chanBufForEachDecoder = 64
+	errTrafficMetaMissing = errors.New("traffic meta is missing")
 )
 
 type Replay interface {
@@ -478,6 +479,16 @@ func (r *replay) constructStaticDecoder(ctx context.Context, readers []cmd.LineR
 
 func (r *replay) constructDynamicDecoder(ctx context.Context) (decoder, error) {
 	decoder := newMergeDecoder()
+	decoder.initialInput = make(chan struct{})
+	decoder.ctx = ctx
+	// Initial discovery and the watcher invoke callbacks serially, so the
+	// watcher owns this list after setup and releases it when discovery exits.
+	var readers []cmd.LineReader
+	closeReaders := func() {
+		for _, reader := range readers {
+			reader.Close()
+		}
+	}
 
 	pathPrefix, err := dynamicInputPrefix(r.cfg.Input)
 	if err != nil {
@@ -518,33 +529,45 @@ func (r *replay) constructDynamicDecoder(ctx context.Context) (decoder, error) {
 
 		// Append the new storage to the list for closing later.
 		r.Lock()
-		defer r.Unlock()
+		if err := ctx.Err(); err != nil {
+			r.Unlock()
+			s.Close()
+			return err
+		}
 
 		reader, err := r.constructReaderForDir(s, filename, filterTime)
 		if err != nil {
+			r.Unlock()
 			s.Close()
 			return err
 		}
 		newDecoder, err := r.constructDecoderForReader(ctx, reader, len(r.storages))
 		if err != nil {
+			r.Unlock()
 			reader.Close()
 			s.Close()
 			return err
 		}
 		r.storages = append(r.storages, s)
+		readers = append(readers, reader)
+		r.Unlock()
 
+		// Adding a reader may wait for Decode. Keep the replay lock free so
+		// Stop can cancel decoding and let the watcher finish cleanup.
 		decoder.AddDecoder(newDecoder)
 		return nil
 	}, r.storages[0])
 
-	// Initial walk. We have to make sure the decoder is not empty before returning this function.
+	// Discover existing inputs first; decoding waits if none has published meta yet.
 	err = watcher.WalkFiles(ctx)
 	// If the first walk fails, return error directly.
 	if err != nil {
+		closeReaders()
 		return nil, err
 	}
 
 	r.wg.RunWithRecover(func() {
+		defer closeReaders()
 		err := watcher.Watch(ctx)
 		if err != nil {
 			r.lg.Info("dir watcher exited", zap.Error(err))
@@ -581,6 +604,11 @@ func (r *replay) constructReaderForDir(inputStorage storeapi.Storage, dir string
 		// manifest, and authentication state must never be shared among children.
 		_, authCfg, err := r.readTrafficMeta(inputStorage)
 		if err != nil {
+			if errors.Is(err, errTrafficMetaMissing) {
+				// The capture publishes meta only after finalization. Leave this
+				// directory unrecorded so the watcher retries it on its next scan.
+				return nil, err
+			}
 			return nil, errors.Errorf("%w: %w", store.ErrReadTraffic, err)
 		}
 		cfg.EncryptionMethod = authCfg.EncryptionMethod
@@ -688,9 +716,10 @@ func (r *replay) readTrafficMeta(storage storeapi.Storage) (store.Meta, store.Re
 		return meta, cfg, errors.Wrapf(err, "read traffic meta failed")
 	}
 	if !exists {
-		// Plaintext capture without a key may omit meta. With a key, meta carries the HMAC.
-		if r.cfg.KeyFile != "" {
-			return meta, cfg, errors.New("traffic meta is missing")
+		// Static plaintext input may omit meta. Dynamic discovery needs meta
+		// as a completion marker before opening any of the capture's files.
+		if r.cfg.KeyFile != "" || r.cfg.DynamicInput {
+			return meta, cfg, errTrafficMetaMissing
 		}
 		return meta, cfg, nil
 	}

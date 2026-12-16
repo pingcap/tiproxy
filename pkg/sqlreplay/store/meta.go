@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
@@ -159,13 +160,20 @@ func IndexTrafficFiles(files []FileInfo) (map[string]int64, error) {
 
 func PreCheckMeta(externalStorage storeapi.Storage) error {
 	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
+	defer cancel()
 	exists, err := externalStorage.FileExists(ctx, metaFile)
-	cancel()
 	if err != nil {
 		return errors.Wrapf(err, "check meta file failed")
 	}
 	if exists {
 		return errors.Errorf("file %s already exists, please remove it before capture", metaFile)
 	}
-	return nil
+	// Failed captures leave no meta. Their traffic must not be mixed into a
+	// later capture, especially when unkeyed replay has no authenticated list.
+	return externalStorage.WalkDir(ctx, &storeapi.WalkOption{ObjPrefix: fileNamePrefix}, func(name string, _ int64) error {
+		if strings.HasPrefix(name, fileNamePrefix) {
+			return errors.Errorf("traffic file %s already exists, please use an empty output directory", name)
+		}
+		return nil
+	})
 }

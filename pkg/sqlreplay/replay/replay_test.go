@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -619,6 +620,99 @@ func TestDynamicInputAuthenticatesEachCapture(t *testing.T) {
 				require.NoError(t, r.err)
 				require.Equal(t, uint64(2), r.replayStats.ReplayedCmds.Load())
 			}
+		})
+	}
+}
+
+func TestDynamicInputWaitsForMeta(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "capture-pending")
+	key := bytes.Repeat([]byte{3}, 32)
+	keyFile := filepath.Join(t.TempDir(), "key")
+	require.NoError(t, os.WriteFile(keyFile, key, 0600))
+	meta := writeNativeCapture(t, dir, store.EncryptAesGCM, key, "select 1")
+	require.NoError(t, os.Remove(filepath.Join(dir, "meta")))
+	r := NewReplay(zap.NewNop(), id.NewIDManager())
+	defer r.Close()
+	require.NoError(t, r.Start(ReplayConfig{
+		Input: filepath.Join(parent, "capture-"), KeyFile: keyFile,
+		StartTime: time.Now(), DryRun: true, DynamicInput: true, ReplayerCount: 1,
+		Format: cmd.FormatNative, PSCloseStrategy: cmd.PSCloseStrategyDirected,
+	}, nil, nil, &backend.BCConfig{}))
+	require.Never(t, func() bool {
+		_, _, _, _, done, _ := r.Progress()
+		return done || r.replayStats.ReplayedCmds.Load() != 0
+	}, 50*time.Millisecond, time.Millisecond)
+	storage, err := store.NewStorage(dir)
+	require.NoError(t, err)
+	require.NoError(t, meta.Write(storage))
+	storage.Close()
+	require.Eventually(t, func() bool {
+		_, _, _, _, done, _ := r.Progress()
+		return done
+	}, 6*time.Second, time.Millisecond)
+	r.Wait()
+	require.NoError(t, r.err)
+	require.Equal(t, uint64(1), r.replayStats.ReplayedCmds.Load())
+}
+
+func countFileScanners() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return bytes.Count(buf[:n], []byte("/store.(*rotateReader).openFileLoop("))
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+func TestDynamicInputClosesReaders(t *testing.T) {
+	for _, setupFailure := range []bool{true, false} {
+		t.Run(fmt.Sprintf("setup_failure=%t", setupFailure), func(t *testing.T) {
+			parent := t.TempDir()
+			dir := filepath.Join(parent, "capture-a")
+			key := bytes.Repeat([]byte{4}, 32)
+			keyFile := filepath.Join(t.TempDir(), "key")
+			require.NoError(t, os.WriteFile(keyFile, key, 0600))
+			meta := writeNativeCapture(t, dir, "", key, "select 1")
+			data, err := os.ReadFile(filepath.Join(dir, meta.Files[0].Name))
+			require.NoError(t, err)
+			for i := range 10 {
+				name := fmt.Sprintf("traffic-2099-01-01T00-00-%02d.log", i)
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), data, 0600))
+				meta.Files = append(meta.Files, store.FileInfo{Name: name, Size: int64(len(data))})
+			}
+			require.NoError(t, meta.Sign(key))
+			storage, err := store.NewStorage(dir)
+			require.NoError(t, err)
+			require.NoError(t, meta.Write(storage))
+			storage.Close()
+			if setupFailure {
+				dirB := filepath.Join(parent, "capture-b")
+				writeNativeCapture(t, dirB, "", bytes.Repeat([]byte{5}, 32), "select 2")
+			}
+			scanners := countFileScanners()
+			r := NewReplay(zap.NewNop(), id.NewIDManager())
+			defer r.Close()
+			require.NoError(t, r.Start(ReplayConfig{
+				Input: filepath.Join(parent, "capture-"), KeyFile: keyFile,
+				StartTime: time.Now(), DryRun: true, DynamicInput: true, ReplayerCount: 1,
+				Format: cmd.FormatNative, PSCloseStrategy: cmd.PSCloseStrategyDirected, WaitOnEOF: true,
+			}, nil, nil, &backend.BCConfig{}))
+			if setupFailure {
+				require.Eventually(t, func() bool {
+					_, _, _, _, done, _ := r.Progress()
+					return done
+				}, time.Second, time.Millisecond)
+				r.Wait()
+				require.ErrorContains(t, r.err, "authentication failed")
+			} else {
+				require.Eventually(t, func() bool { return r.replayStats.ReplayedCmds.Load() > 0 }, time.Second, time.Millisecond)
+				r.Stop(nil, false)
+			}
+			require.Eventually(t, func() bool { return countFileScanners() <= scanners }, time.Second, time.Millisecond,
+				"dynamic readers retained file scanner goroutines")
 		})
 	}
 }

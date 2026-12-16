@@ -4,6 +4,7 @@
 package replay
 
 import (
+	"context"
 	"errors"
 	"io"
 	"sync"
@@ -26,6 +27,10 @@ type mergeDecoder struct {
 
 	decoders map[decoder]struct{}
 	buf      map[decoder]*cmd.Command
+	// Dynamic discovery may find captures before they publish meta. Wait for
+	// the first usable reader instead of treating that temporary state as EOF.
+	initialInput chan struct{}
+	ctx          context.Context
 }
 
 func newMergeDecoder(decoders ...decoder) *mergeDecoder {
@@ -43,6 +48,13 @@ func newMergeDecoder(decoders ...decoder) *mergeDecoder {
 
 // Decode returns the command with the smallest StartTS from multiple decoders.
 func (d *mergeDecoder) Decode() (*cmd.Command, error) {
+	if d.initialInput != nil {
+		select {
+		case <-d.initialInput:
+		case <-d.ctx.Done():
+			return nil, d.ctx.Err()
+		}
+	}
 	d.Lock()
 	defer d.Unlock()
 
@@ -90,6 +102,13 @@ func (d *mergeDecoder) AddDecoder(decoder decoder) {
 
 	d.decoders[decoder] = struct{}{}
 	d.buf[decoder] = nil
+	if d.initialInput != nil {
+		select {
+		case <-d.initialInput:
+		default:
+			close(d.initialInput)
+		}
+	}
 }
 
 type fileCallback func(fileName string)

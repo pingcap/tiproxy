@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/objstore"
@@ -213,6 +214,7 @@ type rotateReader struct {
 	cancel       context.CancelFunc
 	eof          bool
 	terminalErr  error
+	readMu       sync.Mutex
 	// openFileErr is set by openFileLoop before closing fileCh so nextReader can
 	// return the real WalkDir/Open error instead of io.EOF.
 	openFileErr error
@@ -251,6 +253,8 @@ func newRotateReader(lg *zap.Logger, store storeapi.Storage, cfg ReaderCfg) (*ro
 }
 
 func (r *rotateReader) Read(data []byte) (n int, err error) {
+	r.readMu.Lock()
+	defer r.readMu.Unlock()
 	if r.terminalErr != nil {
 		return 0, r.terminalErr
 	}
@@ -298,7 +302,11 @@ func (r *rotateReader) CurFile() string {
 }
 
 func (r *rotateReader) Close() error {
+	// Cancel before taking the lock so a Read waiting for the next file exits.
+	// Then close file handles after that Read has stopped using them.
 	r.cancel()
+	r.readMu.Lock()
+	defer r.readMu.Unlock()
 	r.wg.Wait()
 	for fr := range r.fileCh {
 		if err := fr.reader.Close(); err != nil {
