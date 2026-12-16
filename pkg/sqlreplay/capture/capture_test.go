@@ -4,6 +4,7 @@
 package capture
 
 import (
+	"bytes"
 	"context"
 	"math/rand"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/lib/util/waitgroup"
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
+	"github.com/pingcap/tiproxy/pkg/sqlreplay/cmd"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/store"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -83,6 +85,45 @@ func TestStartAndStop(t *testing.T) {
 	require.Error(t, cpt.Start(cfg))
 	cpt.Stop(nil)
 	cpt.Stop(nil)
+}
+
+func TestCaptureCloseError(t *testing.T) {
+	closeErr := errors.New("close capture writer failed")
+	writer := newMockWriter(store.WriterCfg{})
+	writer.closeErr = closeErr
+	cpt := NewCapture(zap.NewNop())
+	defer cpt.Close()
+	require.NoError(t, cpt.Start(CaptureConfig{
+		Output: t.TempDir(), StartTime: time.Now(), Duration: time.Second,
+		cmdLogger: writer,
+	}))
+	cpt.Stop(nil)
+	_, _, done, err := cpt.Progress()
+	require.True(t, done)
+	require.ErrorIs(t, err, closeErr)
+}
+
+func TestCaptureWriteErrorDrainsBuffers(t *testing.T) {
+	storage, err := store.NewStorage(t.TempDir())
+	require.NoError(t, err)
+	defer storage.Close()
+	writeErr := errors.New("write capture failed")
+	writer := newMockWriter(store.WriterCfg{})
+	writer.writeErr = writeErr
+	cpt := NewCapture(zap.NewNop())
+	cpt.cfg.cmdLogger = writer
+	cpt.storage = storage
+	cpt.status = statusRunning
+	cpt.startTime = time.Now()
+	cpt.cmdCh = make(chan *cmd.Command)
+	bufCh := make(chan *bytes.Buffer, 2)
+	bufCh <- bytes.NewBufferString("first")
+	bufCh <- bytes.NewBufferString("pending")
+	close(bufCh)
+	cpt.flushBuffer(bufCh)
+	// collectCmds must be able to send its final buffer and finish on failure.
+	require.Empty(t, bufCh)
+	require.ErrorIs(t, cpt.err, writeErr)
 }
 
 func TestConcurrency(t *testing.T) {

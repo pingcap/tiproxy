@@ -15,7 +15,9 @@ var _ io.WriteCloser = (*mockWriter)(nil)
 
 type mockWriter struct {
 	sync.Mutex
-	buf bytes.Buffer
+	buf      bytes.Buffer
+	closeErr error
+	writeErr error
 }
 
 func newMockWriter(store.WriterCfg) *mockWriter {
@@ -25,6 +27,9 @@ func newMockWriter(store.WriterCfg) *mockWriter {
 func (w *mockWriter) Write(p []byte) (int, error) {
 	w.Lock()
 	defer w.Unlock()
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
 	return w.buf.Write(p)
 }
 
@@ -35,7 +40,7 @@ func (w *mockWriter) getData() []byte {
 }
 
 func (w *mockWriter) Close() error {
-	return nil
+	return w.closeErr
 }
 
 func mockInitSession() (string, error) {

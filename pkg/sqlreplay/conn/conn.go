@@ -246,12 +246,19 @@ func (c *conn) isReadOnly(command *cmd.Command) bool {
 		return ok
 	case pnet.ComCreateDB, pnet.ComDropDB, pnet.ComDelayedInsert:
 		return false
+	case pnet.ComQuit, pnet.ComInitDB, pnet.ComPing, pnet.ComResetConnection, pnet.ComSetOption,
+		pnet.ComFieldList, pnet.ComStatistics, pnet.ComProcessInfo, pnet.ComSleep, pnet.ComConnect, pnet.ComTime:
+		// Session and status commands carry no arbitrary SQL.
+		return true
+	default:
+		// Unclassified command types are rejected in readonly mode.
+		if c.lg != nil {
+			c.lg.Warn("reject unclassified command in readonly mode",
+				zap.String("cmd_type", command.Type.String()),
+				zap.Uint64("conn_id", command.ConnID))
+		}
+		return false
 	}
-	// Treat ComStmtPrepare and ComStmtClose as read-only to make prepared stmt IDs in capture and replay phases the same.
-	// The problem is that it still requires write privilege. Better solutions are much more complex:
-	// - Replace all prepared DML statements with `SELECT 1`, including ComStmtPrepare and `SET SESSION_STATES`.
-	// - Remove all prepared DML statements and map catpure prepared stmt ID to replay prepared stmt ID, including ComStmtPrepare and `SET SESSION_STATES`.
-	return true
 }
 
 // Maintain prepared statement info so that we can find its info when getting the failed statement and params.

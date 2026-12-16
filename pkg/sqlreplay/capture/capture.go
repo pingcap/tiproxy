@@ -274,18 +274,31 @@ func (c *capture) flushBuffer(bufCh <-chan *bytes.Buffer) {
 		})
 		if err != nil {
 			c.lg.Error("failed to create capture writer", zap.Error(err))
+			c.stop(errors.Wrapf(err, "failed to create capture writer"))
+			for range bufCh {
+			}
 			return
 		}
 	}
 	// Flush all buffers even if the context is timeout.
+	var writeErr error
 	for buf := range bufCh {
-		if _, err := cmdLogger.Write(buf.Bytes()); err != nil {
-			c.stop(errors.Wrapf(err, "failed to flush traffic to disk"))
-			break
+		// After failure, keep receiving so collectCmds can send its final buffer
+		// and exit. Stopping the consumer early can deadlock capture shutdown.
+		if writeErr != nil {
+			continue
+		}
+		if _, writeErr = cmdLogger.Write(buf.Bytes()); writeErr != nil {
+			c.stop(errors.Wrapf(writeErr, "failed to flush traffic to disk"))
 		}
 	}
 	if err := cmdLogger.Close(); err != nil {
 		c.lg.Warn("failed to close command logger", zap.Error(err))
+		c.stop(errors.Wrapf(err, "failed to close command logger"))
+	}
+	var files []store.FileInfo
+	if src, ok := cmdLogger.(interface{ WrittenFiles() []store.FileInfo }); ok {
+		files = src.WrittenFiles()
 	}
 
 	c.Lock()
@@ -295,7 +308,7 @@ func (c *capture) flushBuffer(bufCh <-chan *bytes.Buffer) {
 	storage := c.storage
 	c.Unlock()
 	// Write meta outside of the lock to avoid affecting QPS.
-	c.writeMeta(storage, time.Since(startTime), capturedCmds, filteredCmds)
+	c.writeMeta(storage, time.Since(startTime), capturedCmds, filteredCmds, files)
 }
 
 func (c *capture) InitConn(startTime time.Time, connID uint64, db string) {
@@ -440,10 +453,19 @@ func (c *capture) putCommand(command *cmd.Command) bool {
 	}
 }
 
-func (c *capture) writeMeta(storage storeapi.Storage, duration time.Duration, cmds, filteredCmds uint64) {
-	meta := store.NewMeta(duration, cmds, filteredCmds, c.cfg.EncryptionMethod)
+func (c *capture) writeMeta(storage storeapi.Storage, duration time.Duration, cmds, filteredCmds uint64, files []store.FileInfo) {
+	meta := store.NewMeta(duration, cmds, filteredCmds, store.CanonicalEncryptMethod(c.cfg.EncryptionMethod))
+	meta.Files = files
+	if len(c.cfg.encryptionKey) > 0 {
+		if err := meta.Sign(c.cfg.encryptionKey); err != nil {
+			c.lg.Error("failed to authenticate meta", zap.Error(err))
+			c.stop(errors.Wrapf(err, "failed to authenticate meta"))
+			return
+		}
+	}
 	if err := meta.Write(storage); err != nil {
 		c.lg.Error("failed to write meta", zap.Error(err))
+		c.stop(errors.Wrapf(err, "failed to write meta"))
 	}
 }
 
@@ -462,6 +484,10 @@ func (c *capture) Progress() (float64, time.Time, bool, error) {
 
 // stopNoLock must be called after holding a lock.
 func (c *capture) stopNoLock(err error) {
+	// The final flush can fail after stopping has already begun.
+	if c.status != statusIdle && c.err == nil {
+		c.err = err
+	}
 	if c.status != statusRunning {
 		return
 	}
@@ -471,9 +497,6 @@ func (c *capture) stopNoLock(err error) {
 		c.cancel = nil
 	}
 	close(c.cmdCh)
-	if c.err == nil {
-		c.err = err
-	}
 	c.conns = map[uint64]*connState{}
 }
 

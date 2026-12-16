@@ -36,6 +36,10 @@ type ReaderCfg struct {
 	// Reader will skip the files whose end time is before FileNameFilterTime.
 	FileNameFilterTime time.Time
 	WaitOnEOF          bool
+	// FileList is the authenticated capture list. Nil reads every traffic file.
+	// A non-nil map, including an empty one, skips files that are not listed.
+	// Listed files whose size differs from the map fail the read.
+	FileList map[string]int64
 }
 
 var _ cmd.LineReader = (*loader)(nil)

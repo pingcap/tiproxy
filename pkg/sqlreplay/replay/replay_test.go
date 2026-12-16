@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/lib/util/logger"
@@ -374,10 +375,11 @@ func TestLoadEncryptionKey(t *testing.T) {
 	storage, err := store.NewStorage(dir)
 	require.NoError(t, err)
 	defer storage.Close()
-	require.NoError(t, meta.Write(storage))
 	keyFile := filepath.Join(dir, "encryption")
 	key := make([]byte, 32)
 	require.NoError(t, os.WriteFile(keyFile, key, 0600))
+	require.NoError(t, meta.Sign(key))
+	require.NoError(t, meta.Write(storage))
 	now := time.Now()
 
 	tests := []struct {
@@ -420,6 +422,93 @@ func TestLoadEncryptionKey(t *testing.T) {
 			replay.Close()
 		}
 	}
+}
+
+func TestPlaintextMetaFileList(t *testing.T) {
+	dir := t.TempDir()
+	storage, err := store.NewStorage(dir)
+	require.NoError(t, err)
+	defer storage.Close()
+	key := make([]byte, 32)
+	keyFile := filepath.Join(t.TempDir(), "key")
+	require.NoError(t, os.WriteFile(keyFile, key, 0600))
+	meta := store.NewMeta(time.Second, 1, 0, "")
+	require.NoError(t, meta.Sign(key))
+	require.NoError(t, meta.Write(storage))
+	// The signed list is empty, so the extra file is skipped while reading.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "traffic-2026-12-16T12-00-00.log"), []byte("extra"), 0600))
+	r := NewReplay(zap.NewNop(), id.NewIDManager())
+	r.cfg = ReplayConfig{KeyFile: keyFile}
+	r.storages = []storeapi.Storage{storage}
+	require.NoError(t, r.loadTrafficMeta())
+	require.NotNil(t, r.trafficFiles)
+	require.Empty(t, r.trafficFiles)
+	reader, err := store.NewReader(zap.NewNop(), storage, store.ReaderCfg{FileList: r.trafficFiles})
+	require.NoError(t, err)
+	buf := make([]byte, 8)
+	_, _, err = reader.Read(buf)
+	require.ErrorIs(t, err, io.EOF)
+	reader.Close()
+}
+
+func TestRejectUnauthenticatedMeta(t *testing.T) {
+	dir := t.TempDir()
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	keyFile := filepath.Join(dir, "encryption")
+	require.NoError(t, os.WriteFile(keyFile, key, 0600))
+	storage, err := store.NewStorage(dir)
+	require.NoError(t, err)
+	defer storage.Close()
+
+	unsigned := store.NewMeta(time.Second, 1, 0, "")
+	require.NoError(t, unsigned.Write(storage))
+	cfg := ReplayConfig{
+		Input:           dir,
+		Username:        "u1",
+		StartTime:       time.Now(),
+		KeyFile:         keyFile,
+		DryRun:          true,
+		PSCloseStrategy: cmd.PSCloseStrategyDirected,
+		readers:         []cmd.LineReader{newMockNormalLoader()},
+	}
+	replay := NewReplay(zap.NewNop(), id.NewIDManager())
+	err = replay.Start(cfg, nil, nil, &backend.BCConfig{})
+	require.ErrorContains(t, err, "no authentication tag")
+
+	unsigned.EncryptMethod = "unknown"
+	require.NoError(t, unsigned.Write(storage))
+	err = replay.Start(cfg, nil, nil, &backend.BCConfig{})
+	require.ErrorContains(t, err, "unsupported encrypt method")
+
+	signed := store.NewMeta(time.Second, 1, 0, store.EncryptAesGCM)
+	require.NoError(t, signed.Sign(key))
+	signed.EncryptMethod = ""
+	require.NoError(t, signed.Write(storage))
+	err = replay.Start(cfg, nil, nil, &backend.BCConfig{})
+	require.ErrorContains(t, err, "authentication failed")
+
+	// A key is configured, so an unsigned meta is rejected. There is no plaintext override.
+	plain := store.NewMeta(time.Second, 1, 0, "")
+	require.NoError(t, plain.Write(storage))
+	err = replay.Start(cfg, nil, nil, &backend.BCConfig{})
+	require.ErrorContains(t, err, "no authentication tag")
+
+	encrypted := store.NewMeta(time.Second, 1, 0, store.EncryptAesGCM)
+	require.NoError(t, encrypted.Sign(key))
+	require.NoError(t, encrypted.Write(storage))
+	// Each replay owns its reader; a buffered decoder may still be exiting.
+	cfg.readers = []cmd.LineReader{newMockNormalLoader()}
+	replay = NewReplay(zap.NewNop(), id.NewIDManager())
+	err = replay.Start(cfg, nil, nil, &backend.BCConfig{})
+	require.NoError(t, err)
+	replay.Lock()
+	require.Equal(t, key, replay.cfg.encryptionKey)
+	require.Equal(t, store.EncryptAesGCM, replay.meta.EncryptMethod)
+	replay.Unlock()
+	replay.Close()
 }
 
 func TestIgnoreErrors(t *testing.T) {

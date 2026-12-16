@@ -4,6 +4,7 @@
 package store
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -35,4 +36,31 @@ func TestCompressReadWrite(t *testing.T) {
 	n, err = io.ReadFull(reader, data)
 	require.Equal(t, 4, n)
 	require.ErrorContains(t, err, "EOF")
+}
+
+func TestCompressCloseError(t *testing.T) {
+	dst := &compressFailWriter{}
+	writer := newCompressWriter(zap.NewNop(), dst)
+	_, err := writer.Write([]byte("test"))
+	require.NoError(t, err)
+	dst.err = errors.New("flush failed")
+	require.ErrorIs(t, writer.Close(), dst.err)
+	require.True(t, dst.closed)
+}
+
+type compressFailWriter struct {
+	err    error
+	closed bool
+}
+
+func (w *compressFailWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	return len(p), nil
+}
+
+func (w *compressFailWriter) Close() error {
+	w.closed = true
+	return nil
 }

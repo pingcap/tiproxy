@@ -89,6 +89,7 @@ type replay struct {
 	sync.Mutex
 	cfg              ReplayConfig
 	meta             store.Meta
+	trafficFiles     map[string]int64
 	storages         []storeapi.Storage
 	replayStats      conn.ReplayStats
 	dedup            *cmd.DeDup
@@ -137,7 +138,6 @@ func (r *replay) Start(cfg ReplayConfig, backendTLSConfig *tls.Config, hsHandler
 	defer r.Unlock()
 	r.cfg = cfg
 	r.storages = storages
-	r.meta = *r.readMeta()
 	r.startTime = cfg.StartTime
 	r.endTime = time.Time{}
 	r.progress = 0
@@ -149,11 +149,11 @@ func (r *replay) Start(cfg ReplayConfig, backendTLSConfig *tls.Config, hsHandler
 	r.closeConnCh = make(chan uint64, maxPendingCloseRequests)
 	r.execInfoCh = make(chan conn.ExecInfo, maxPendingExecInfo)
 	r.fileExecTracker = newFileExecTracker(r.lg)
-	key, err := store.LoadEncryptionKey(r.meta.EncryptMethod, cfg.KeyFile)
-	if err != nil {
-		return errors.Wrapf(err, "failed to load encryption key")
+	if err := r.loadTrafficMeta(); err != nil {
+		closeStorages(storages)
+		r.storages = nil
+		return err
 	}
-	r.cfg.encryptionKey = key
 
 	hsHandler = NewHandshakeHandler(hsHandler)
 	r.connCreator = cfg.connCreator
@@ -565,6 +565,7 @@ func (r *replay) constructReaderForDir(inputStorage storeapi.Storage, dir string
 		EncryptionMethod:   r.meta.EncryptMethod,
 		FileNameFilterTime: filterTime,
 		WaitOnEOF:          r.cfg.WaitOnEOF,
+		FileList:           r.trafficFiles,
 	}
 	if cfg.FileNameFilterTime.IsZero() {
 		cfg.FileNameFilterTime = r.cfg.CommandStartTime
@@ -638,15 +639,76 @@ func (r *replay) Progress() (float64, time.Time, time.Time, time.Time, bool, err
 	return r.progress, r.endTime, curCmdTs, curCmdEndTs, r.startTime.IsZero(), r.err
 }
 
-func (r *replay) readMeta() *store.Meta {
-	m := new(store.Meta)
-	if r.cfg.Format == cmd.FormatNative || r.cfg.Format == "" {
-		// The `native` format always has only one storage.
-		if err := m.Read(r.storages[0]); err != nil {
-			r.lg.Error("read meta failed", zap.Error(err))
-		}
+// loadTrafficMeta decides how traffic files are decrypted.
+// The encryption method comes only from meta, and only after its HMAC verifies.
+// Previous unauthenticated AES-256-CTR captures are not read: there is no decoder and no migration.
+func (r *replay) loadTrafficMeta() error {
+	r.meta = store.Meta{}
+	r.trafficFiles = nil
+	r.cfg.encryptionKey = nil
+	if r.cfg.Format.IsAuditLogFormat() {
+		return nil
 	}
-	return m
+	meta, exists, err := store.ReadMetaIfExists(r.storages[0])
+	if err != nil {
+		return errors.Wrapf(err, "read traffic meta failed")
+	}
+	if !exists {
+		// Plaintext capture without a key may omit meta. With a key, meta carries the HMAC.
+		if r.cfg.KeyFile != "" {
+			return errors.New("traffic meta is missing")
+		}
+		return nil
+	}
+	r.meta = *meta
+	return r.authenticateMeta()
+}
+
+func (r *replay) authenticateMeta() error {
+	switch store.CanonicalEncryptMethod(r.meta.EncryptMethod) {
+	case "", store.EncryptAesGCM:
+	default:
+		return errors.Errorf("unsupported encrypt method in traffic meta: %s", r.meta.EncryptMethod)
+	}
+	if r.cfg.KeyFile != "" {
+		key, err := r.verifyMeta()
+		if err != nil {
+			return err
+		}
+		if store.IsEncryptedMethod(r.meta.EncryptMethod) {
+			r.meta.EncryptMethod = store.EncryptAesGCM
+			r.cfg.encryptionKey = key
+			return nil
+		}
+		r.meta.EncryptMethod = ""
+		r.cfg.encryptionKey = nil
+		return nil
+	}
+	// No key file: only an unsigned plaintext meta is valid. An encryption method
+	// or a MAC cannot be checked, and CTR ciphertext is not accepted in its place.
+	if r.meta.MAC != "" || store.IsEncryptedMethod(r.meta.EncryptMethod) {
+		return errors.Wrapf(errors.New("security.encryption-key-path is not set"), "failed to load encryption key")
+	}
+	return nil
+}
+
+func (r *replay) verifyMeta() ([]byte, error) {
+	if r.cfg.KeyFile == "" {
+		return nil, errors.Wrapf(errors.New("security.encryption-key-path is not set"), "failed to load encryption key")
+	}
+	key, err := store.ReadEncryptionKeyFile(r.cfg.KeyFile)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to load encryption key")
+	}
+	if err := r.meta.VerifyMAC(key); err != nil {
+		return nil, err
+	}
+	// The reader applies this list while scanning. Files outside it are skipped.
+	r.trafficFiles, err = store.IndexTrafficFiles(r.meta.Files)
+	if err != nil {
+		return nil, err
+	}
+	return key, nil
 }
 
 func (r *replay) reportLoop(ctx context.Context) {

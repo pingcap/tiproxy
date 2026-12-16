@@ -10,6 +10,7 @@ import (
 	"io"
 	"path"
 	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -45,6 +46,7 @@ type rotateWriter struct {
 	// with the same timestamp-based name, which could overwrite the previous file
 	// in object storage.
 	lastFileTS string
+	files      []FileInfo
 }
 
 func newRotateWriter(lg *zap.Logger, externalStorage storeapi.Storage, cfg WriterCfg) (*rotateWriter, error) {
@@ -122,34 +124,78 @@ func (w *rotateWriter) flush(force bool) error {
 	}
 	w.lastFileTS = tsStr
 	fileName := fmt.Sprintf("%s%s%s%s", fileNamePrefix, tsStr, fileNameSuffix, ext)
-	// rotateWriter -> encryptWriter -> compressWriter -> file
+	// plaintext -> gzip (optional) -> AES-GCM (optional) -> file.
+	// Encryption is the outer layer so authentication runs before decompression.
 	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
 	fileWriter, err := w.storage.Create(ctx, fileName, &storeapi.WriterOption{})
 	cancel()
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	var writer io.WriteCloser = NewStorageWriter(fileWriter)
+	counter := &countingWriteCloser{WriteCloser: NewStorageWriter(fileWriter)}
+	writer, err := newWriterWithEncryptOpts(counter, w.cfg.EncryptionMethod, w.cfg.EncryptionKey, fileName)
+	if err != nil {
+		_ = counter.Close()
+		w.removeIncomplete(fileName)
+		return err
+	}
 	if w.cfg.Compress {
 		writer = newCompressWriter(w.lg, writer)
 	}
-	if writer, err = newWriterWithEncryptOpts(writer, w.cfg.EncryptionMethod, w.cfg.EncryptionKey); err != nil {
-		return err
-	}
-	if _, err := writer.Write(w.buf.Bytes()); err != nil {
+	// Keep the plaintext buffered until the file is fully closed. Encryption
+	// writes its final authentication tag during Close, and a partial object
+	// would make the authenticated file list disagree with the directory.
+	if _, err = writer.Write(w.buf.Bytes()); err != nil {
 		_ = writer.Close()
+		w.removeIncomplete(fileName)
+		return errors.WithStack(err)
+	}
+	if err = writer.Close(); err != nil {
+		w.removeIncomplete(fileName)
 		return errors.WithStack(err)
 	}
 	w.writeLen = 0
 	w.buf.Reset()
-	if err := writer.Close(); err != nil {
-		return errors.WithStack(err)
-	}
+	w.files = append(w.files, FileInfo{Name: fileName, Size: counter.n})
 	return nil
 }
 
+func (w *rotateWriter) removeIncomplete(name string) {
+	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
+	defer cancel()
+	if err := w.storage.DeleteFile(ctx, name); err != nil {
+		w.lg.Warn("failed to remove incomplete traffic file", zap.String("file", name), zap.Error(err))
+	}
+}
+
+// WrittenFiles returns traffic files flushed so far, in write order.
+func (w *rotateWriter) WrittenFiles() []FileInfo {
+	if len(w.files) == 0 {
+		return nil
+	}
+	out := make([]FileInfo, len(w.files))
+	copy(out, w.files)
+	return out
+}
+
+type countingWriteCloser struct {
+	io.WriteCloser
+	n int64
+}
+
+func (c *countingWriteCloser) Write(p []byte) (int, error) {
+	n, err := c.WriteCloser.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
 func (w *rotateWriter) Close() error {
-	return w.flush(true)
+	// Close writes the final encryption tag. One retry covers a storage error
+	// after the partial object has been removed; the plaintext is still buffered.
+	if err := w.flush(true); err != nil {
+		return w.flush(true)
+	}
+	return nil
 }
 
 type Reader interface {
@@ -189,6 +235,14 @@ type rotateReader struct {
 	// next file without listing the whole directory again.
 	fileMetaCache    []fileMeta
 	fileMetaCacheIdx int
+	// expected is the authenticated file list in read order.
+	// Nil means the reader does not restrict files. expectedIdx is the next file
+	// that must appear; a gap means that file is missing.
+	expected    []string
+	expectedIdx int
+	// skipped records traffic files already reported as absent from the meta list.
+	// The directory scan revisits later files while choosing the next one.
+	skipped map[string]struct{}
 }
 
 func newRotateReader(lg *zap.Logger, store storeapi.Storage, cfg ReaderCfg) (*rotateReader, error) {
@@ -198,6 +252,7 @@ func newRotateReader(lg *zap.Logger, store storeapi.Storage, cfg ReaderCfg) (*ro
 		storage: store,
 		fileCh:  make(chan fileReader, 1),
 	}
+	r.prepareExpected()
 	childCtx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	r.wg.Run(func() {
@@ -283,6 +338,24 @@ func (r *rotateReader) openFileLoop(ctx context.Context) error {
 				if !strings.HasPrefix(name, fileNamePrefix) {
 					return false, nil
 				}
+				// Match against the authenticated list as files are visited.
+				// A separate directory scan before replay is too slow for multi-day captures.
+				if r.cfg.FileList != nil {
+					expected, ok := r.cfg.FileList[name]
+					if !ok {
+						if _, seen := r.skipped[name]; !seen {
+							if r.skipped == nil {
+								r.skipped = make(map[string]struct{})
+							}
+							r.skipped[name] = struct{}{}
+							r.lg.Warn("skip traffic file not in meta", zap.String("file", name))
+						}
+						return false, nil
+					}
+					if expected != size {
+						return false, errors.Errorf("traffic file %s size %d does not match meta size %d", name, size, expected)
+					}
+				}
 				if !filterFileByTime(name, fileNamePrefix, r.cfg.FileNameFilterTime) {
 					return false, nil
 				}
@@ -310,7 +383,15 @@ func (r *rotateReader) openFileLoop(ctx context.Context) error {
 				time.Sleep(10 * time.Millisecond)
 				continue
 			}
+			if err := r.missingExpected("", time.Time{}); err != nil {
+				r.openFileErr = err
+				return err
+			}
 			return io.EOF
+		}
+		if err := r.missingExpected(minFileName, minFileTime); err != nil {
+			r.openFileErr = err
+			return err
 		}
 		// Storage implementations handle retries and timeouts inside Open.
 		fr, err := r.storage.Open(ctx, minFileName, &storeapi.ReaderOption{})
@@ -348,19 +429,21 @@ func (r *rotateReader) nextReader() error {
 	r.externalFile = fileReader
 	r.absolutePath = path.Join(r.storage.URI(), fileReader.fileName)
 	r.lg.Info("reading file", zap.String("file", r.absolutePath))
-	// rotateReader -> encryptReader -> compressReader -> file
+	// file -> AES-GCM (optional) -> gzip (optional) -> plaintext.
+	// The decryptor returns bytes only after the whole file authenticates.
 	var err error
+	r.reader, err = newReaderWithEncryptOpts(r.reader, r.cfg.EncryptionMethod, r.cfg.EncryptionKey, fileReader.fileName)
+	if err != nil {
+		_ = r.closeFile()
+		return err
+	}
 	if strings.HasSuffix(fileReader.fileName, fileCompressFormat) {
 		if r.reader, err = newCompressReader(r.reader); err != nil {
 			_ = r.closeFile()
 			return err
 		}
 	}
-	r.reader, err = newReaderWithEncryptOpts(r.reader, r.cfg.EncryptionMethod, r.cfg.EncryptionKey)
-	if err != nil {
-		_ = r.closeFile()
-	}
-	return err
+	return nil
 }
 
 const walkBatchSize = 1000
@@ -446,18 +529,19 @@ func (r *rotateReader) walkFile(ctx context.Context, curfileName string, fn func
 		if size <= 0 && strings.HasSuffix(name, "/") {
 			return nil
 		}
-		idx := len(batch)
-		batch = append(batch, fileMeta{
-			fileName: name,
-			fileSize: size,
-		})
 		valid, err := fn(name, size)
 		if err != nil {
 			return err
 		}
-		if valid {
-			selectedIdx = idx
+		// Rejected entries before the first match need no cache. Keep walking
+		// until a match is found, even across a full batch of unlisted files.
+		if selectedIdx < 0 && !valid {
+			return nil
 		}
+		if valid {
+			selectedIdx = len(batch)
+		}
+		batch = append(batch, fileMeta{fileName: name, fileSize: size})
 		if len(batch) >= walkBatchSize {
 			return errWalkBatchEnd
 		}
@@ -478,6 +562,51 @@ func (r *rotateReader) walkFile(ctx context.Context, curfileName string, fn func
 	} else {
 		r.fileMetaCache = r.fileMetaCache[:0]
 		r.fileMetaCacheIdx = 0
+	}
+	return nil
+}
+
+func (r *rotateReader) prepareExpected() {
+	if r.cfg.FileList == nil {
+		return
+	}
+	prefix := getFileNamePrefix(r.cfg.Format)
+	r.expected = make([]string, 0, len(r.cfg.FileList))
+	for name := range r.cfg.FileList {
+		r.expected = append(r.expected, name)
+	}
+	sort.Slice(r.expected, func(i, j int) bool {
+		left := parseFileTime(r.expected[i], prefix)
+		right := parseFileTime(r.expected[j], prefix)
+		if left.Equal(right) {
+			return r.expected[i] < r.expected[j]
+		}
+		return left.Before(right)
+	})
+}
+
+// missingExpected reports a listed file that should already have been read.
+// opened is the file about to be read. An empty opened checks the files still left.
+func (r *rotateReader) missingExpected(opened string, openedTime time.Time) error {
+	if r.expected == nil {
+		return nil
+	}
+	prefix := getFileNamePrefix(r.cfg.Format)
+	for r.expectedIdx < len(r.expected) {
+		name := r.expected[r.expectedIdx]
+		fileTime := parseFileTime(name, prefix)
+		if fileTime.IsZero() || !filterFileByTime(name, prefix, r.cfg.FileNameFilterTime) {
+			r.expectedIdx++
+			continue
+		}
+		if opened != "" && name == opened {
+			r.expectedIdx++
+			return nil
+		}
+		if opened != "" && !fileTime.Before(openedTime) {
+			return nil
+		}
+		return errors.Errorf("traffic file %s from meta is missing", name)
 	}
 	return nil
 }
