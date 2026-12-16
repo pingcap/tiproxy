@@ -91,16 +91,19 @@ func TestCaptureCloseError(t *testing.T) {
 	closeErr := errors.New("close capture writer failed")
 	writer := newMockWriter(store.WriterCfg{})
 	writer.closeErr = closeErr
+	dir := t.TempDir()
 	cpt := NewCapture(zap.NewNop())
 	defer cpt.Close()
 	require.NoError(t, cpt.Start(CaptureConfig{
-		Output: t.TempDir(), StartTime: time.Now(), Duration: time.Second,
+		Output: dir, StartTime: time.Now(), Duration: time.Second,
 		cmdLogger: writer,
 	}))
 	cpt.Stop(nil)
 	_, _, done, err := cpt.Progress()
 	require.True(t, done)
 	require.ErrorIs(t, err, closeErr)
+	_, err = os.Stat(filepath.Join(dir, "meta"))
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestCaptureWriteErrorDrainsBuffers(t *testing.T) {
@@ -124,6 +127,9 @@ func TestCaptureWriteErrorDrainsBuffers(t *testing.T) {
 	// collectCmds must be able to send its final buffer and finish on failure.
 	require.Empty(t, bufCh)
 	require.ErrorIs(t, cpt.err, writeErr)
+	_, exists, err := store.ReadMetaIfExists(storage)
+	require.NoError(t, err)
+	require.False(t, exists)
 }
 
 func TestConcurrency(t *testing.T) {
@@ -300,10 +306,20 @@ func TestProgress(t *testing.T) {
 	require.Less(t, progress, 1.0)
 	require.True(t, done)
 
-	m := store.Meta{}
 	storage, err := store.NewStorage(cfg.Output)
 	require.NoError(t, err)
 	defer storage.Close()
+	_, exists, err := store.ReadMetaIfExists(storage)
+	require.NoError(t, err)
+	require.False(t, exists)
+	// A successful capture still publishes command count and duration.
+	require.NoError(t, cpt.Start(cfg))
+	setStartTime(time.Now().Add(-5 * time.Second))
+	cpt.Capture(StmtInfo{
+		Request: packet, StartTime: time.Now(), ConnID: 100, InitSession: mockInitSession,
+	})
+	cpt.Stop(nil)
+	m := store.Meta{}
 	require.NoError(t, m.Read(storage))
 	require.Equal(t, uint64(2), m.Cmds)
 	require.GreaterOrEqual(t, m.Duration, 5*time.Second)

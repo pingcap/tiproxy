@@ -210,6 +210,28 @@ func TestBufferedDecoderImmediateError(t *testing.T) {
 	require.Equal(t, testErr, err)
 }
 
+func TestBufferedDecoderCancelWhileIgnoringError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d := newBufferedDecoder(ctx, decoderFunc(func() (*cmd.Command, error) {
+		cancel()
+		return nil, errors.New("command decode failed")
+	}), 1, true)
+	select {
+	case _, ok := <-d.ch:
+		require.False(t, ok)
+		require.ErrorIs(t, d.err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("decoder kept retrying errors after cancellation")
+	}
+}
+
+type decoderFunc func() (*cmd.Command, error)
+
+func (f decoderFunc) Decode() (*cmd.Command, error) {
+	return f()
+}
+
 func TestBufferedDecoderContextCancellation(t *testing.T) {
 	now := time.Now()
 	commands := make([]*cmd.Command, 10)

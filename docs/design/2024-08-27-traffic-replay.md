@@ -89,6 +89,8 @@ It's trivial to lose traffic during failure, so TiProxy doesn't need to flush th
 
 The traffic files contain sensitive data, so TiProxy may encrypt them with AES-256-GCM. Capture accepts `aes256-gcm` and the existing config value `aes256-ctr`; both write only this GCM layout. Replay does not take an encryption method: it uses the method stored in `meta` after the HMAC verifies. The previous unauthenticated AES-256-CTR files are not decoded and there is no migration. Each file has a random nonce prefix and per-chunk authentication tags bound to the file name. `meta` is HMAC-authenticated with the same key, so the encryption method and file list cannot be changed without the key. Replay matches files against that list as it reads them and skips files that are not listed, instead of scanning the whole directory before starting. Files are rotated and compressed every 300MB. Compression is inside encryption, so authentication is checked before decompression.
 
+When `security.encryption-key-path` is configured, replay also requires authenticated metadata for plaintext captures. Existing unsigned plaintext captures must be recaptured or replayed in a separate environment without an encryption key configured. A keyed replay server does not fall back to unsigned metadata.
+
 To fully simulate the real workload, users may capture the traffic of days, so TiProxy also needs to compress data or store data on object storage systems.
 
 ### Traffic Replay

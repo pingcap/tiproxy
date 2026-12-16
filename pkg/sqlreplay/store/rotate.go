@@ -27,6 +27,9 @@ import (
 
 var _ io.WriteCloser = (*rotateWriter)(nil)
 
+// ErrReadTraffic marks a terminal file error that replay must not ignore.
+var ErrReadTraffic = errors.New("read traffic file failed")
+
 // rotateWriter is a writer that writes to a file and rotates the file when the
 // file size reaches the configured limit. It also ensures that the file name
 // is unique by appending a timestamp to the file name.
@@ -41,12 +44,10 @@ type rotateWriter struct {
 	lg       *zap.Logger
 	writeLen int
 	buf      *bytes.Buffer
-	// lastFileTS is the last timestamp string (formatted with logTimeLayout)
-	// that was used in a file name. It's used to avoid creating multiple files
-	// with the same timestamp-based name, which could overwrite the previous file
-	// in object storage.
-	lastFileTS string
-	files      []FileInfo
+	// Reserve timestamps even for failed attempts so retries cannot overwrite
+	// an earlier rotation when the wall clock has not advanced.
+	lastFileTime time.Time
+	files        []FileInfo
 }
 
 func newRotateWriter(lg *zap.Logger, externalStorage storeapi.Storage, cfg WriterCfg) (*rotateWriter, error) {
@@ -86,13 +87,8 @@ func (w *rotateWriter) Write(data []byte) (n int, err error) {
 // the timestamp when the file is *closed*, which is consistent with TiDB audit
 // log plugin files where the timestamp represents the end time of the file.
 //
-// If forceWait is false, and the newly generated timestamp string would be the
-// same as the previous one, we skip flushing to avoid overwriting the last
-// file and keep accumulating data in the buffer.
-// If forceWait is true (used on Close), and the newly generated timestamp
-// string would be the same as the previous one, we synthetically advance the
-// timestamp by 1ms to guarantee both a flush and a non-conflicting file name
-// without waiting.
+// If force is false, wait for the wall clock to pass the last reserved timestamp.
+// Close forces a flush by advancing that timestamp by 1ms when necessary.
 func (w *rotateWriter) flush(force bool) error {
 	if w.buf == nil || w.writeLen == 0 {
 		return nil
@@ -105,25 +101,15 @@ func (w *rotateWriter) flush(force bool) error {
 	// in object storage (e.g. S3). The time format is the same as audit log
 	// plugin files, but with a different prefix. The timestamp is generated
 	// when the buffer is flushed to disk, which approximates the file end time.
-	//
-	// We compare formatted timestamp strings to avoid generating multiple files
-	// with the same name:
-	ts := time.Now().In(time.Local)
-	tsStr := ts.Format(logTimeLayout)
-	if w.lastFileTS != "" && tsStr == w.lastFileTS {
+	ts := time.Now().In(time.Local).Truncate(time.Millisecond)
+	if !ts.After(w.lastFileTime) {
 		if !force {
-			// Continue to accumulate data in the current buffer until the timestamp
-			// changes so we can safely generate a new, non-conflicting file.
 			return nil
 		}
-		// Close() should not block waiting for the wall clock to advance. Instead,
-		// if the formatted timestamp would collide with the previous one, bump the
-		// timestamp by 1ms to ensure a strictly increasing suffix in the file
-		// name.
-		tsStr = ts.Add(time.Millisecond).Format(logTimeLayout)
+		ts = w.lastFileTime.Add(time.Millisecond)
 	}
-	w.lastFileTS = tsStr
-	fileName := fmt.Sprintf("%s%s%s%s", fileNamePrefix, tsStr, fileNameSuffix, ext)
+	w.lastFileTime = ts
+	fileName := fmt.Sprintf("%s%s%s%s", fileNamePrefix, ts.Format(logTimeLayout), fileNameSuffix, ext)
 	// plaintext -> gzip (optional) -> AES-GCM (optional) -> file.
 	// Encryption is the outer layer so authentication runs before decompression.
 	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
@@ -226,6 +212,7 @@ type rotateReader struct {
 	wg           waitgroup.WaitGroup
 	cancel       context.CancelFunc
 	eof          bool
+	terminalErr  error
 	// openFileErr is set by openFileLoop before closing fileCh so nextReader can
 	// return the real WalkDir/Open error instead of io.EOF.
 	openFileErr error
@@ -263,7 +250,18 @@ func newRotateReader(lg *zap.Logger, store storeapi.Storage, cfg ReaderCfg) (*ro
 	return r, nil
 }
 
-func (r *rotateReader) Read(data []byte) (int, error) {
+func (r *rotateReader) Read(data []byte) (n int, err error) {
+	if r.terminalErr != nil {
+		return 0, r.terminalErr
+	}
+	defer func() {
+		if err != nil && !errors.Is(err, io.EOF) {
+			// File errors cannot be retried by decoding another command. Preserve
+			// the cause and keep returning it instead of turning failure into EOF.
+			r.terminalErr = errors.Errorf("%w: %w", ErrReadTraffic, err)
+			err = r.terminalErr
+		}
+	}()
 	if r.eof {
 		r.lg.Info("rotateReader reached EOF", zap.String("file", r.absolutePath))
 		return 0, io.EOF
@@ -286,7 +284,7 @@ func (r *rotateReader) Read(data []byte) (int, error) {
 		}
 		_ = r.closeFile()
 		if err := r.nextReader(); err != nil {
-			r.eof = true
+			r.eof = errors.Is(err, io.EOF)
 			return m, err
 		}
 		if m > 0 {
@@ -379,13 +377,17 @@ func (r *rotateReader) openFileLoop(ctx context.Context) error {
 			return err
 		}
 		if minFileName == "" {
-			if r.cfg.WaitOnEOF {
-				time.Sleep(10 * time.Millisecond)
-				continue
-			}
 			if err := r.missingExpected("", time.Time{}); err != nil {
 				r.openFileErr = err
 				return err
+			}
+			if r.cfg.WaitOnEOF {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(10 * time.Millisecond):
+				}
+				continue
 			}
 			return io.EOF
 		}

@@ -306,7 +306,13 @@ func (c *capture) flushBuffer(bufCh <-chan *bytes.Buffer) {
 	capturedCmds := c.capturedCmds
 	filteredCmds := c.filteredCmds
 	storage := c.storage
+	captureErr := c.err
 	c.Unlock()
+	// A manifest marks a completed capture. Publishing it after a failed flush
+	// would let replay report success for an incomplete set of commands.
+	if captureErr != nil {
+		return
+	}
 	// Write meta outside of the lock to avoid affecting QPS.
 	c.writeMeta(storage, time.Since(startTime), capturedCmds, filteredCmds, files)
 }

@@ -307,7 +307,7 @@ func (r *replay) readCommands(decodeCtx context.Context, execCtx context.Context
 				err = nil
 				break
 			}
-			if r.cfg.IgnoreErrs {
+			if r.cfg.IgnoreErrs && !errors.Is(err, store.ErrReadTraffic) {
 				r.lg.Error("failed to decode command", zap.Error(err))
 				err = nil
 				continue
@@ -520,15 +520,18 @@ func (r *replay) constructDynamicDecoder(ctx context.Context) (decoder, error) {
 		r.Lock()
 		defer r.Unlock()
 
-		r.storages = append(r.storages, s)
 		reader, err := r.constructReaderForDir(s, filename, filterTime)
 		if err != nil {
+			s.Close()
 			return err
 		}
-		newDecoder, err := r.constructDecoderForReader(ctx, reader, len(r.storages)-1)
+		newDecoder, err := r.constructDecoderForReader(ctx, reader, len(r.storages))
 		if err != nil {
+			reader.Close()
+			s.Close()
 			return err
 		}
+		r.storages = append(r.storages, s)
 
 		decoder.AddDecoder(newDecoder)
 		return nil
@@ -541,15 +544,21 @@ func (r *replay) constructDynamicDecoder(ctx context.Context) (decoder, error) {
 		return nil, err
 	}
 
-	r.wg.Add(1)
-	go func() {
-		defer r.wg.Done()
-
+	r.wg.RunWithRecover(func() {
 		err := watcher.Watch(ctx)
 		if err != nil {
 			r.lg.Info("dir watcher exited", zap.Error(err))
+			// readCommands owns final shutdown after draining connections.
+			r.Lock()
+			if r.err == nil {
+				r.err = err
+			}
+			if r.cancel != nil {
+				r.cancel()
+			}
+			r.Unlock()
 		}
-	}()
+	}, nil, r.lg)
 
 	if r.cfg.BufSize > 0 {
 		return newBufferedDecoder(ctx, decoder, r.cfg.BufSize, r.cfg.IgnoreErrs), nil
@@ -567,12 +576,22 @@ func (r *replay) constructReaderForDir(inputStorage storeapi.Storage, dir string
 		WaitOnEOF:          r.cfg.WaitOnEOF,
 		FileList:           r.trafficFiles,
 	}
+	if r.cfg.DynamicInput && !r.cfg.Format.IsAuditLogFormat() {
+		// Each capture directory owns its meta. The watched parent has no
+		// manifest, and authentication state must never be shared among children.
+		_, authCfg, err := r.readTrafficMeta(inputStorage)
+		if err != nil {
+			return nil, errors.Errorf("%w: %w", store.ErrReadTraffic, err)
+		}
+		cfg.EncryptionMethod = authCfg.EncryptionMethod
+		cfg.EncryptionKey = authCfg.EncryptionKey
+		cfg.FileList = authCfg.FileList
+	}
 	if cfg.FileNameFilterTime.IsZero() {
 		cfg.FileNameFilterTime = r.cfg.CommandStartTime
 	}
 	reader, err := store.NewReader(r.lg.Named("loader"), inputStorage, cfg)
 	if err != nil {
-		reader.Close()
 		return nil, err
 	}
 
@@ -646,69 +665,63 @@ func (r *replay) loadTrafficMeta() error {
 	r.meta = store.Meta{}
 	r.trafficFiles = nil
 	r.cfg.encryptionKey = nil
-	if r.cfg.Format.IsAuditLogFormat() {
+	if r.cfg.Format.IsAuditLogFormat() || r.cfg.DynamicInput {
 		return nil
 	}
-	meta, exists, err := store.ReadMetaIfExists(r.storages[0])
+	meta, cfg, err := r.readTrafficMeta(r.storages[0])
 	if err != nil {
-		return errors.Wrapf(err, "read traffic meta failed")
+		return err
+	}
+	r.meta = meta
+	r.trafficFiles = cfg.FileList
+	r.cfg.encryptionKey = cfg.EncryptionKey
+	return nil
+}
+
+// readTrafficMeta returns authentication settings for one directory without
+// changing replay-wide state, so dynamic readers retain their own file lists.
+func (r *replay) readTrafficMeta(storage storeapi.Storage) (store.Meta, store.ReaderCfg, error) {
+	var meta store.Meta
+	var cfg store.ReaderCfg
+	m, exists, err := store.ReadMetaIfExists(storage)
+	if err != nil {
+		return meta, cfg, errors.Wrapf(err, "read traffic meta failed")
 	}
 	if !exists {
 		// Plaintext capture without a key may omit meta. With a key, meta carries the HMAC.
 		if r.cfg.KeyFile != "" {
-			return errors.New("traffic meta is missing")
+			return meta, cfg, errors.New("traffic meta is missing")
 		}
-		return nil
+		return meta, cfg, nil
 	}
-	r.meta = *meta
-	return r.authenticateMeta()
-}
-
-func (r *replay) authenticateMeta() error {
-	switch store.CanonicalEncryptMethod(r.meta.EncryptMethod) {
+	meta = *m
+	switch store.CanonicalEncryptMethod(meta.EncryptMethod) {
 	case "", store.EncryptAesGCM:
 	default:
-		return errors.Errorf("unsupported encrypt method in traffic meta: %s", r.meta.EncryptMethod)
+		return meta, cfg, errors.Errorf("unsupported encrypt method in traffic meta: %s", meta.EncryptMethod)
 	}
 	if r.cfg.KeyFile != "" {
-		key, err := r.verifyMeta()
+		key, err := store.ReadEncryptionKeyFile(r.cfg.KeyFile)
 		if err != nil {
-			return err
+			return meta, cfg, errors.Wrapf(err, "failed to load encryption key")
 		}
-		if store.IsEncryptedMethod(r.meta.EncryptMethod) {
-			r.meta.EncryptMethod = store.EncryptAesGCM
-			r.cfg.encryptionKey = key
-			return nil
+		if err := meta.VerifyMAC(key); err != nil {
+			return meta, cfg, err
 		}
-		r.meta.EncryptMethod = ""
-		r.cfg.encryptionKey = nil
-		return nil
+		cfg.FileList, err = store.IndexTrafficFiles(meta.Files)
+		if err != nil {
+			return meta, cfg, err
+		}
+		if store.IsEncryptedMethod(meta.EncryptMethod) {
+			cfg.EncryptionKey = key
+		}
+	} else if meta.MAC != "" || store.IsEncryptedMethod(meta.EncryptMethod) {
+		// No key file: only an unsigned plaintext meta is valid.
+		return meta, cfg, errors.Wrapf(errors.New("security.encryption-key-path is not set"), "failed to load encryption key")
 	}
-	// No key file: only an unsigned plaintext meta is valid. An encryption method
-	// or a MAC cannot be checked, and CTR ciphertext is not accepted in its place.
-	if r.meta.MAC != "" || store.IsEncryptedMethod(r.meta.EncryptMethod) {
-		return errors.Wrapf(errors.New("security.encryption-key-path is not set"), "failed to load encryption key")
-	}
-	return nil
-}
-
-func (r *replay) verifyMeta() ([]byte, error) {
-	if r.cfg.KeyFile == "" {
-		return nil, errors.Wrapf(errors.New("security.encryption-key-path is not set"), "failed to load encryption key")
-	}
-	key, err := store.ReadEncryptionKeyFile(r.cfg.KeyFile)
-	if err != nil {
-		return nil, errors.Wrapf(err, "failed to load encryption key")
-	}
-	if err := r.meta.VerifyMAC(key); err != nil {
-		return nil, err
-	}
-	// The reader applies this list while scanning. Files outside it are skipped.
-	r.trafficFiles, err = store.IndexTrafficFiles(r.meta.Files)
-	if err != nil {
-		return nil, err
-	}
-	return key, nil
+	meta.EncryptMethod = store.CanonicalEncryptMethod(meta.EncryptMethod)
+	cfg.EncryptionMethod = meta.EncryptMethod
+	return meta, cfg, nil
 }
 
 func (r *replay) reportLoop(ctx context.Context) {

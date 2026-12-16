@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -638,6 +639,49 @@ func TestFlushCloseErrorDoesNotLeavePartialFile(t *testing.T) {
 	require.Equal(t, []byte("traffic"), got)
 }
 
+func TestCloseRetryReservesFileNames(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		storage, err := NewStorage(dir)
+		require.NoError(t, err)
+		defer storage.Close()
+		failing := &createFailStorage{Storage: storage}
+		writer, err := newRotateWriter(zap.NewNop(), failing, WriterCfg{FileSize: 4})
+		require.NoError(t, err)
+		_, err = writer.Write([]byte("keep"))
+		require.NoError(t, err)
+		_, err = writer.Write([]byte("next"))
+		require.NoError(t, err)
+		// The wall clock stays at T. Close reserves T+1, then its retry must
+		// advance past that failed attempt instead of overwriting T.
+		failing.failNext = true
+		require.NoError(t, writer.Close())
+		files := writer.WrittenFiles()
+		require.Len(t, files, 2)
+		require.NotEqual(t, files[0].Name, files[1].Name)
+		got, err := os.ReadFile(filepath.Join(dir, files[0].Name))
+		require.NoError(t, err)
+		require.Equal(t, "keep", string(got))
+		got, err = os.ReadFile(filepath.Join(dir, files[1].Name))
+		require.NoError(t, err)
+		require.Equal(t, "next", string(got))
+		requireWrittenSizes(t, dir, files)
+	})
+}
+
+type createFailStorage struct {
+	storeapi.Storage
+	failNext bool
+}
+
+func (s *createFailStorage) Create(ctx context.Context, name string, opt *storeapi.WriterOption) (objectio.Writer, error) {
+	if s.failNext {
+		s.failNext = false
+		return nil, errors.New("create failed")
+	}
+	return s.Storage.Create(ctx, name, opt)
+}
+
 type closeFailStorage struct {
 	storeapi.Storage
 	failed bool
@@ -724,6 +768,33 @@ func TestReaderSkipsUnlistedBatch(t *testing.T) {
 	got, err := io.ReadAll(reader)
 	require.NoError(t, err)
 	require.Equal(t, "keep", string(got))
+}
+
+func TestWaitOnEOFMissingListedFile(t *testing.T) {
+	storage, err := NewStorage(t.TempDir())
+	require.NoError(t, err)
+	defer storage.Close()
+	reader, err := newRotateReader(zap.NewNop(), storage, ReaderCfg{
+		WaitOnEOF: true,
+		FileList:  map[string]int64{"traffic-2026-12-16T12-00-00.log": 4},
+	})
+	require.NoError(t, err)
+	defer reader.Close()
+	result := make(chan error, 1)
+	var wg waitgroup.WaitGroup
+	wg.Run(func() {
+		_, err := reader.Read(make([]byte, 4))
+		result <- err
+	}, nil)
+	select {
+	case err = <-result:
+		require.ErrorIs(t, err, ErrReadTraffic)
+		require.ErrorContains(t, err, "missing")
+	case <-time.After(time.Second):
+		t.Error("missing listed file was hidden by WaitOnEOF")
+	}
+	require.NoError(t, reader.Close())
+	wg.Wait()
 }
 
 func TestBrokenFileReturnsError(t *testing.T) {

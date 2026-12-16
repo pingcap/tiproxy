@@ -166,14 +166,17 @@ func (rw *NativeDecoder) Decode(reader LineReader) (c *Command, err error) {
 			c.Payload[0] = c.Type.Byte()
 			if payloadLen > 0 {
 				if filename, lineIdx, err = reader.Read(c.Payload[1:]); err != nil {
-					return nil, errors.Errorf("%s, line %d: reading Payload failed: %s", filename, lineIdx, err.Error())
+					if errors.Is(err, io.EOF) {
+						err = io.ErrUnexpectedEOF
+					}
+					return nil, errors.Wrapf(err, "%s, line %d: reading Payload failed", filename, lineIdx)
 				}
 			}
 			// skip '\n'
 			var data [1]byte
 			if filename, lineIdx, err = reader.Read(data[:]); err != nil {
 				if !errors.Is(err, io.EOF) {
-					return nil, errors.Errorf("%s, line %d: skipping new line failed: %s", filename, lineIdx, err.Error())
+					return nil, errors.Wrapf(err, "%s, line %d: skipping new line failed", filename, lineIdx)
 				}
 				return nil, err
 			}
