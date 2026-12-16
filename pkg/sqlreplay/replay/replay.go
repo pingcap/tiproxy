@@ -479,7 +479,6 @@ func (r *replay) constructStaticDecoder(ctx context.Context, readers []cmd.LineR
 
 func (r *replay) constructDynamicDecoder(ctx context.Context) (decoder, error) {
 	decoder := newMergeDecoder()
-	decoder.initialInput = make(chan struct{})
 	decoder.ctx = ctx
 	// Initial discovery and the watcher invoke callbacks serially, so the
 	// watcher owns this list after setup and releases it when discovery exits.
@@ -513,7 +512,9 @@ func (r *replay) constructDynamicDecoder(ctx context.Context) (decoder, error) {
 			filterTime = r.cfg.CommandEndTime
 		}
 		curCmdEndTs := r.replayStats.CurCmdEndTs.Load()
-		if curCmdEndTs > 0 {
+		// Another native capture's progress does not mean commands in this
+		// newly completed directory have been replayed.
+		if curCmdEndTs > 0 && r.cfg.Format.IsAuditLogFormat() {
 			t := time.Unix(0, curCmdEndTs)
 			if t.After(filterTime) {
 				filterTime = t
@@ -539,6 +540,9 @@ func (r *replay) constructDynamicDecoder(ctx context.Context) (decoder, error) {
 		if err != nil {
 			r.Unlock()
 			s.Close()
+			if errors.Is(err, errTrafficMetaMissing) {
+				decoder.SetInputPending(filename, true)
+			}
 			return err
 		}
 		newDecoder, err := r.constructDecoderForReader(ctx, reader, len(r.storages))
@@ -555,6 +559,7 @@ func (r *replay) constructDynamicDecoder(ctx context.Context) (decoder, error) {
 		// Adding a reader may wait for Decode. Keep the replay lock free so
 		// Stop can cancel decoding and let the watcher finish cleanup.
 		decoder.AddDecoder(newDecoder)
+		decoder.SetInputPending(filename, false)
 		return nil
 	}, r.storages[0])
 

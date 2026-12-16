@@ -625,35 +625,62 @@ func TestDynamicInputAuthenticatesEachCapture(t *testing.T) {
 }
 
 func TestDynamicInputWaitsForMeta(t *testing.T) {
-	parent := t.TempDir()
-	dir := filepath.Join(parent, "capture-pending")
-	key := bytes.Repeat([]byte{3}, 32)
-	keyFile := filepath.Join(t.TempDir(), "key")
-	require.NoError(t, os.WriteFile(keyFile, key, 0600))
-	meta := writeNativeCapture(t, dir, store.EncryptAesGCM, key, "select 1")
-	require.NoError(t, os.Remove(filepath.Join(dir, "meta")))
+	for _, completedSibling := range []bool{false, true} {
+		t.Run(fmt.Sprintf("completed_sibling=%t", completedSibling), func(t *testing.T) {
+			parent := t.TempDir()
+			dir := filepath.Join(parent, "capture-pending")
+			key := bytes.Repeat([]byte{3}, 32)
+			keyFile := filepath.Join(t.TempDir(), "key")
+			require.NoError(t, os.WriteFile(keyFile, key, 0600))
+			var completed uint64
+			if completedSibling {
+				writeNativeCapture(t, filepath.Join(parent, "capture-completed"), store.EncryptAesGCM, key, "select 1")
+				completed = 1
+			}
+			meta := writeNativeCapture(t, dir, store.EncryptAesGCM, key, "select 2")
+			require.NoError(t, os.Remove(filepath.Join(dir, "meta")))
+			r := NewReplay(zap.NewNop(), id.NewIDManager())
+			defer r.Close()
+			require.NoError(t, r.Start(ReplayConfig{
+				Input: filepath.Join(parent, "capture-"), KeyFile: keyFile,
+				StartTime: time.Now(), DryRun: true, DynamicInput: true, ReplayerCount: 1, BufSize: 100,
+				Format: cmd.FormatNative, PSCloseStrategy: cmd.PSCloseStrategyDirected,
+			}, nil, nil, &backend.BCConfig{}))
+			require.Eventually(t, func() bool { return r.replayStats.ReplayedCmds.Load() == completed }, time.Second, time.Millisecond)
+			require.Never(t, func() bool {
+				_, _, _, _, done, _ := r.Progress()
+				return done || r.replayStats.ReplayedCmds.Load() > completed
+			}, 50*time.Millisecond, time.Millisecond)
+			storage, err := store.NewStorage(dir)
+			require.NoError(t, err)
+			require.NoError(t, meta.Write(storage))
+			storage.Close()
+			require.Eventually(t, func() bool {
+				_, _, _, _, done, _ := r.Progress()
+				return done
+			}, 6*time.Second, time.Millisecond)
+			r.Wait()
+			require.NoError(t, r.err)
+			require.Equal(t, completed+1, r.replayStats.ReplayedCmds.Load())
+		})
+	}
+}
+
+func TestDynamicInputWithoutAssignedDirectory(t *testing.T) {
 	r := NewReplay(zap.NewNop(), id.NewIDManager())
 	defer r.Close()
 	require.NoError(t, r.Start(ReplayConfig{
-		Input: filepath.Join(parent, "capture-"), KeyFile: keyFile,
-		StartTime: time.Now(), DryRun: true, DynamicInput: true, ReplayerCount: 1,
-		Format: cmd.FormatNative, PSCloseStrategy: cmd.PSCloseStrategyDirected,
+		Input: filepath.Join(t.TempDir(), "capture-"), StartTime: time.Now(),
+		DryRun: true, DynamicInput: true, ReplayerCount: 1,
+		Format: cmd.FormatAuditLogPlugin, PSCloseStrategy: cmd.PSCloseStrategyDirected,
 	}, nil, nil, &backend.BCConfig{}))
-	require.Never(t, func() bool {
-		_, _, _, _, done, _ := r.Progress()
-		return done || r.replayStats.ReplayedCmds.Load() != 0
-	}, 50*time.Millisecond, time.Millisecond)
-	storage, err := store.NewStorage(dir)
-	require.NoError(t, err)
-	require.NoError(t, meta.Write(storage))
-	storage.Close()
 	require.Eventually(t, func() bool {
 		_, _, _, _, done, _ := r.Progress()
 		return done
-	}, 6*time.Second, time.Millisecond)
+	}, time.Second, time.Millisecond)
 	r.Wait()
 	require.NoError(t, r.err)
-	require.Equal(t, uint64(1), r.replayStats.ReplayedCmds.Load())
+	require.Zero(t, r.replayStats.ReplayedCmds.Load())
 }
 
 func countFileScanners() int {

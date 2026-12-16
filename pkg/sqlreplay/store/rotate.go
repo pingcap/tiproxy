@@ -49,6 +49,9 @@ type rotateWriter struct {
 	// an earlier rotation when the wall clock has not advanced.
 	lastFileTime time.Time
 	files        []FileInfo
+	// Cleanup failure is terminal: another flush could hide a leftover object
+	// from the manifest while unkeyed replay still reads it.
+	cleanupErr error
 }
 
 func newRotateWriter(lg *zap.Logger, externalStorage storeapi.Storage, cfg WriterCfg) (*rotateWriter, error) {
@@ -64,6 +67,9 @@ func newRotateWriter(lg *zap.Logger, externalStorage storeapi.Storage, cfg Write
 }
 
 func (w *rotateWriter) Write(data []byte) (n int, err error) {
+	if w.cleanupErr != nil {
+		return 0, w.cleanupErr
+	}
 	if len(data) == 0 {
 		return 0, nil
 	}
@@ -91,6 +97,9 @@ func (w *rotateWriter) Write(data []byte) (n int, err error) {
 // If force is false, wait for the wall clock to pass the last reserved timestamp.
 // Close forces a flush by advancing that timestamp by 1ms when necessary.
 func (w *rotateWriter) flush(force bool) error {
+	if w.cleanupErr != nil {
+		return w.cleanupErr
+	}
 	if w.buf == nil || w.writeLen == 0 {
 		return nil
 	}
@@ -123,8 +132,7 @@ func (w *rotateWriter) flush(force bool) error {
 	writer, err := newWriterWithEncryptOpts(counter, w.cfg.EncryptionMethod, w.cfg.EncryptionKey, fileName)
 	if err != nil {
 		_ = counter.Close()
-		w.removeIncomplete(fileName)
-		return err
+		return w.removeIncomplete(fileName, err)
 	}
 	if w.cfg.Compress {
 		writer = newCompressWriter(w.lg, writer)
@@ -134,12 +142,10 @@ func (w *rotateWriter) flush(force bool) error {
 	// would make the authenticated file list disagree with the directory.
 	if _, err = writer.Write(w.buf.Bytes()); err != nil {
 		_ = writer.Close()
-		w.removeIncomplete(fileName)
-		return errors.WithStack(err)
+		return w.removeIncomplete(fileName, errors.WithStack(err))
 	}
 	if err = writer.Close(); err != nil {
-		w.removeIncomplete(fileName)
-		return errors.WithStack(err)
+		return w.removeIncomplete(fileName, errors.WithStack(err))
 	}
 	w.writeLen = 0
 	w.buf.Reset()
@@ -147,12 +153,15 @@ func (w *rotateWriter) flush(force bool) error {
 	return nil
 }
 
-func (w *rotateWriter) removeIncomplete(name string) {
+func (w *rotateWriter) removeIncomplete(name string, cause error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
 	defer cancel()
 	if err := w.storage.DeleteFile(ctx, name); err != nil {
 		w.lg.Warn("failed to remove incomplete traffic file", zap.String("file", name), zap.Error(err))
+		w.cleanupErr = errors.Errorf("%w: %w", cause, errors.Wrapf(err, "remove incomplete traffic file %s failed", name))
+		return w.cleanupErr
 	}
+	return cause
 }
 
 // WrittenFiles returns traffic files flushed so far, in write order.
@@ -180,6 +189,9 @@ func (w *rotateWriter) Close() error {
 	// Close writes the final encryption tag. One retry covers a storage error
 	// after the partial object has been removed; the plaintext is still buffered.
 	if err := w.flush(true); err != nil {
+		if w.cleanupErr != nil {
+			return err
+		}
 		return w.flush(true)
 	}
 	return nil

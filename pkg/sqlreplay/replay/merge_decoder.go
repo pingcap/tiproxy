@@ -27,10 +27,11 @@ type mergeDecoder struct {
 
 	decoders map[decoder]struct{}
 	buf      map[decoder]*cmd.Command
-	// Dynamic discovery may find captures before they publish meta. Wait for
-	// the first usable reader instead of treating that temporary state as EOF.
-	initialInput chan struct{}
-	ctx          context.Context
+	// Dynamic discovery must wait for every discovered directory whose
+	// capture has not published meta yet.
+	pendingInputs map[string]struct{}
+	inputChanged  chan struct{}
+	ctx           context.Context
 }
 
 func newMergeDecoder(decoders ...decoder) *mergeDecoder {
@@ -41,23 +42,35 @@ func newMergeDecoder(decoders ...decoder) *mergeDecoder {
 		buf[d] = nil
 	}
 	return &mergeDecoder{
-		decoders: decodersMap,
-		buf:      buf,
+		decoders:     decodersMap,
+		buf:          buf,
+		inputChanged: make(chan struct{}),
 	}
 }
 
 // Decode returns the command with the smallest StartTS from multiple decoders.
 func (d *mergeDecoder) Decode() (*cmd.Command, error) {
-	if d.initialInput != nil {
+	for {
+		d.Lock()
+		command, err := d.decodeNext()
+		waiting := err == io.EOF && len(d.pendingInputs) > 0
+		changed := d.inputChanged
+		d.Unlock()
+		if !waiting {
+			return command, err
+		}
+		// Check pending inputs and subscribe to changes under the same lock,
+		// so publishing metadata cannot race with a successful EOF.
 		select {
-		case <-d.initialInput:
+		case <-changed:
 		case <-d.ctx.Done():
 			return nil, d.ctx.Err()
 		}
 	}
-	d.Lock()
-	defer d.Unlock()
+}
 
+// decodeNext must be called with the merge lock held.
+func (d *mergeDecoder) decodeNext() (*cmd.Command, error) {
 	for decoder := range d.decoders {
 		if d.buf[decoder] == nil {
 			cmd, err := decoder.Decode()
@@ -102,13 +115,30 @@ func (d *mergeDecoder) AddDecoder(decoder decoder) {
 
 	d.decoders[decoder] = struct{}{}
 	d.buf[decoder] = nil
-	if d.initialInput != nil {
-		select {
-		case <-d.initialInput:
-		default:
-			close(d.initialInput)
-		}
+	d.signalInputChange()
+}
+
+func (d *mergeDecoder) SetInputPending(name string, pending bool) {
+	d.Lock()
+	defer d.Unlock()
+	if _, exists := d.pendingInputs[name]; exists == pending {
+		return
 	}
+	if pending {
+		if d.pendingInputs == nil {
+			d.pendingInputs = make(map[string]struct{})
+		}
+		d.pendingInputs[name] = struct{}{}
+	} else {
+		delete(d.pendingInputs, name)
+	}
+	d.signalInputChange()
+}
+
+// signalInputChange must be called with the merge lock held.
+func (d *mergeDecoder) signalInputChange() {
+	close(d.inputChanged)
+	d.inputChanged = make(chan struct{})
 }
 
 type fileCallback func(fileName string)

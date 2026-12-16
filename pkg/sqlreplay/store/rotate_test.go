@@ -639,6 +639,32 @@ func TestFlushCloseErrorDoesNotLeavePartialFile(t *testing.T) {
 	require.Equal(t, []byte("traffic"), got)
 }
 
+func TestCloseCleanupFailureIsTerminal(t *testing.T) {
+	dir := t.TempDir()
+	storage, err := NewStorage(dir)
+	require.NoError(t, err)
+	defer storage.Close()
+	writer, err := newRotateWriter(zap.NewNop(), &deleteFailStorage{
+		Storage: &closeFailStorage{Storage: storage},
+	}, WriterCfg{FileSize: 1024})
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("traffic"))
+	require.NoError(t, err)
+	for range 2 {
+		require.ErrorContains(t, writer.Close(), "delete failed")
+		require.Empty(t, writer.WrittenFiles())
+		require.Equal(t, 1, countTrafficFiles(t, dir), "cleanup failure must prevent another flush")
+	}
+}
+
+type deleteFailStorage struct {
+	storeapi.Storage
+}
+
+func (s *deleteFailStorage) DeleteFile(context.Context, string) error {
+	return errors.New("delete failed")
+}
+
 func TestCloseRetryReservesFileNames(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
