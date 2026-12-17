@@ -53,6 +53,9 @@ func (c *dirWatcher) Watch(ctx context.Context) error {
 		case <-ticker.C:
 			err := c.WalkFiles(ctx)
 			if err != nil {
+				if errors.Is(err, ErrReadTraffic) {
+					return err
+				}
 				c.lg.Warn("dir watcher encountered error", zap.Error(err))
 			}
 		}
@@ -87,6 +90,9 @@ func (c *dirWatcher) WalkFiles(ctx context.Context) error {
 		c.lg.Info("found new directory", zap.String("dir", dir))
 		err := c.onNewDir(dir)
 		if err != nil {
+			if errors.Is(err, ErrReadTraffic) {
+				return err
+			}
 			c.lg.Warn("failed to handle new directory", zap.String("dir", dir), zap.Error(err))
 		} else {
 			c.recordedDirs[dir] = struct{}{}

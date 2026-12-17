@@ -5,6 +5,7 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 	"time"
 
@@ -65,6 +66,26 @@ func TestEncode(t *testing.T) {
 		require.Equal(t, cmd.CapturedPsID, newCmd.CapturedPsID, "case %d, buf: %s", i, buf.String())
 		require.Equal(t, cmd.PreparedStmt, newCmd.PreparedStmt, "case %d, buf: %s", i, buf.String())
 	}
+}
+
+func TestNativeDecodePreservesReadError(t *testing.T) {
+	readErr := errors.New("file authentication failed")
+	for _, packet := range [][]byte{{pnet.ComQuery.Byte(), '1'}, {pnet.ComQuit.Byte()}} {
+		var buf bytes.Buffer
+		require.NoError(t, NewNativeEncoder().Encode(NewCommand(packet, time.Now(), 1), &buf))
+		reader := &readErrorReader{mockReader: mockReader{data: buf.Bytes()}, err: readErr}
+		_, err := NewNativeDecoder().Decode(reader)
+		require.ErrorIs(t, err, readErr)
+	}
+}
+
+type readErrorReader struct {
+	mockReader
+	err error
+}
+
+func (r *readErrorReader) Read([]byte) (string, int, error) {
+	return "", 0, r.err
 }
 
 func TestDecodeError(t *testing.T) {

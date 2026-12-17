@@ -27,10 +27,14 @@ func newCompressWriter(lg *zap.Logger, writer io.WriteCloser) *compressWriter {
 }
 
 func (w *compressWriter) Close() error {
-	if err := w.WriteCloser.Close(); err != nil {
+	err := w.WriteCloser.Close()
+	if err != nil {
 		w.lg.Warn("failed to close writer", zap.Error(err))
 	}
-	return w.internalWriter.Close()
+	if closeErr := w.internalWriter.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 var _ io.Reader = (*compressReader)(nil)

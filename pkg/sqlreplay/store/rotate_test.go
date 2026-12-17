@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -60,6 +61,15 @@ func listFiles(t *testing.T, dir string) []string {
 		names = append(names, f.Name())
 	}
 	return names
+}
+
+func requireWrittenSizes(t *testing.T, dir string, files []FileInfo) {
+	t.Helper()
+	for _, f := range files {
+		st, err := os.Stat(filepath.Join(dir, f.Name))
+		require.NoError(t, err)
+		require.Equal(t, f.Size, st.Size(), f.Name)
+	}
 }
 
 func countTrafficFiles(t *testing.T, dir string) int {
@@ -369,20 +379,17 @@ func TestCompressAndEncrypt(t *testing.T) {
 	}
 	require.NoError(t, writer.Close())
 
-	// make sure data is compressed after encryption
+	// Compression is inside encryption, so the stored bytes are not gzip.
 	files := listFiles(t, tmpDir)
 	require.Len(t, files, 2)
+	requireWrittenSizes(t, tmpDir, writer.WrittenFiles())
 	for _, name := range files {
 		require.True(t, strings.HasPrefix(name, fileNamePrefix))
 		require.True(t, strings.HasSuffix(name, fileCompressFormat))
 		file, err := os.Open(filepath.Join(tmpDir, name))
 		require.NoError(t, err)
-		greader, err := gzip.NewReader(file)
-		require.NoError(t, err)
-		data := make([]byte, 1000)
-		n, err := io.ReadFull(greader, data)
-		require.ErrorContains(t, err, "EOF")
-		require.Equal(t, 20, n)
+		_, err = gzip.NewReader(file)
+		require.Error(t, err)
 		require.NoError(t, file.Close())
 	}
 
@@ -398,6 +405,31 @@ func TestCompressAndEncrypt(t *testing.T) {
 	require.ErrorContains(t, err, "EOF")
 	require.Equal(t, 8, n)
 	require.Equal(t, []byte("testtest"), data[:8])
+	require.NoError(t, reader.Close())
+
+	for _, name := range files {
+		path := filepath.Join(tmpDir, name)
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		raw[len(raw)/2] ^= 0x01
+		require.NoError(t, os.WriteFile(path, raw, 0600))
+	}
+	reader, err = newRotateReader(zap.NewNop(), storage, ReaderCfg{
+		Dir:              tmpDir,
+		EncryptionMethod: EncryptAes,
+		EncryptionKey:    key,
+	})
+	require.NoError(t, err)
+	tampered := make([]byte, 8)
+	n, err = reader.Read(tampered)
+	require.Error(t, err)
+	require.Zero(t, n)
+	require.Equal(t, make([]byte, len(tampered)), tampered)
+	require.NoError(t, reader.Close())
+	reader, err = newRotateReader(zap.NewNop(), storage, ReaderCfg{EncryptionMethod: "unknown"})
+	require.NoError(t, err)
+	_, err = reader.Read(tampered)
+	require.ErrorContains(t, err, "unsupported encrypt method")
 	require.NoError(t, reader.Close())
 }
 
@@ -573,6 +605,222 @@ func TestWalkS3(t *testing.T) {
 	// Batch caching should list S3 in pages instead of once per file.
 	require.LessOrEqual(t, selectedFileCount, 5)
 	require.Equal(t, "tidb-audit-2025-09-19T16-54-45.999.log", curFilename)
+}
+
+func TestFlushCloseErrorDoesNotLeavePartialFile(t *testing.T) {
+	dir := t.TempDir()
+	storage, err := NewStorage(dir)
+	require.NoError(t, err)
+	defer storage.Close()
+	key := genAesKey()
+	writer, err := newRotateWriter(zap.NewNop(), &closeFailStorage{Storage: storage}, WriterCfg{
+		FileSize:         1024,
+		EncryptionMethod: EncryptAesGCM,
+		EncryptionKey:    key,
+	})
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("traffic"))
+	require.NoError(t, err)
+	// The first close fails after the final authentication tag is written.
+	// Close retries once and must leave a single complete file.
+	require.NoError(t, writer.Close())
+	require.Equal(t, 1, countTrafficFiles(t, dir))
+	requireWrittenSizes(t, dir, writer.WrittenFiles())
+
+	reader, err := newRotateReader(zap.NewNop(), storage, ReaderCfg{
+		EncryptionMethod: EncryptAesGCM,
+		EncryptionKey:    key,
+	})
+	require.NoError(t, err)
+	defer reader.Close()
+	got := make([]byte, len("traffic"))
+	_, err = io.ReadFull(reader, got)
+	require.NoError(t, err)
+	require.Equal(t, []byte("traffic"), got)
+}
+
+func TestCloseCleanupFailureIsTerminal(t *testing.T) {
+	dir := t.TempDir()
+	storage, err := NewStorage(dir)
+	require.NoError(t, err)
+	defer storage.Close()
+	writer, err := newRotateWriter(zap.NewNop(), &deleteFailStorage{
+		Storage: &closeFailStorage{Storage: storage},
+	}, WriterCfg{FileSize: 1024})
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("traffic"))
+	require.NoError(t, err)
+	for range 2 {
+		require.ErrorContains(t, writer.Close(), "delete failed")
+		require.Empty(t, writer.WrittenFiles())
+		require.Equal(t, 1, countTrafficFiles(t, dir), "cleanup failure must prevent another flush")
+	}
+}
+
+type deleteFailStorage struct {
+	storeapi.Storage
+}
+
+func (s *deleteFailStorage) DeleteFile(context.Context, string) error {
+	return errors.New("delete failed")
+}
+
+func TestCloseRetryReservesFileNames(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		storage, err := NewStorage(dir)
+		require.NoError(t, err)
+		defer storage.Close()
+		failing := &createFailStorage{Storage: storage}
+		writer, err := newRotateWriter(zap.NewNop(), failing, WriterCfg{FileSize: 4})
+		require.NoError(t, err)
+		_, err = writer.Write([]byte("keep"))
+		require.NoError(t, err)
+		_, err = writer.Write([]byte("next"))
+		require.NoError(t, err)
+		// The wall clock stays at T. Close reserves T+1, then its retry must
+		// advance past that failed attempt instead of overwriting T.
+		failing.failNext = true
+		require.NoError(t, writer.Close())
+		files := writer.WrittenFiles()
+		require.Len(t, files, 2)
+		require.NotEqual(t, files[0].Name, files[1].Name)
+		got, err := os.ReadFile(filepath.Join(dir, files[0].Name))
+		require.NoError(t, err)
+		require.Equal(t, "keep", string(got))
+		got, err = os.ReadFile(filepath.Join(dir, files[1].Name))
+		require.NoError(t, err)
+		require.Equal(t, "next", string(got))
+		requireWrittenSizes(t, dir, files)
+	})
+}
+
+type createFailStorage struct {
+	storeapi.Storage
+	failNext bool
+}
+
+func (s *createFailStorage) Create(ctx context.Context, name string, opt *storeapi.WriterOption) (objectio.Writer, error) {
+	if s.failNext {
+		s.failNext = false
+		return nil, errors.New("create failed")
+	}
+	return s.Storage.Create(ctx, name, opt)
+}
+
+type closeFailStorage struct {
+	storeapi.Storage
+	failed bool
+}
+
+func (s *closeFailStorage) Create(ctx context.Context, name string, opt *storeapi.WriterOption) (objectio.Writer, error) {
+	w, err := s.Storage.Create(ctx, name, opt)
+	if err != nil || s.failed {
+		return w, err
+	}
+	s.failed = true
+	return &errOnCloseWriter{Writer: w}, nil
+}
+
+type errOnCloseWriter struct {
+	objectio.Writer
+}
+
+func (w *errOnCloseWriter) Close(ctx context.Context) error {
+	_ = w.Writer.Close(ctx)
+	return errors.New("close failed")
+}
+
+func TestReaderUsesMetaFileList(t *testing.T) {
+	dir := t.TempDir()
+	storage, err := NewStorage(dir)
+	require.NoError(t, err)
+	defer storage.Close()
+	listed := "traffic-2026-12-16T12-00-00.log"
+	extra := "traffic-2026-12-16T12-00-01.log"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, listed), []byte("keep"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, extra), []byte("skip"), 0600))
+
+	reader, err := newRotateReader(zap.NewNop(), storage, ReaderCfg{
+		FileList: map[string]int64{listed: 4},
+	})
+	require.NoError(t, err)
+	got := make([]byte, 4)
+	_, err = io.ReadFull(reader, got)
+	require.NoError(t, err)
+	require.Equal(t, []byte("keep"), got)
+	_, err = reader.Read(got)
+	require.ErrorIs(t, err, io.EOF)
+	require.NoError(t, reader.Close())
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, listed), []byte("keep!"), 0600))
+	reader, err = newRotateReader(zap.NewNop(), storage, ReaderCfg{
+		FileList: map[string]int64{listed: 4},
+	})
+	require.NoError(t, err)
+	_, err = reader.Read(got)
+	require.ErrorContains(t, err, "does not match meta size")
+	require.NoError(t, reader.Close())
+
+	require.NoError(t, os.Remove(filepath.Join(dir, listed)))
+	reader, err = newRotateReader(zap.NewNop(), storage, ReaderCfg{
+		FileList: map[string]int64{
+			listed: 4,
+			extra:  4,
+		},
+	})
+	require.NoError(t, err)
+	_, err = reader.Read(got)
+	require.ErrorContains(t, err, "missing")
+	require.NoError(t, reader.Close())
+}
+
+func TestReaderSkipsUnlistedBatch(t *testing.T) {
+	dir := t.TempDir()
+	storage, err := NewStorage(dir)
+	require.NoError(t, err)
+	defer storage.Close()
+	for i := range walkBatchSize {
+		name := fmt.Sprintf("traffic-2026-12-15T12-00-00.%03d.log", i)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("skip"), 0600))
+	}
+	listed := "traffic-2026-12-16T12-00-00.log"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, listed), []byte("keep"), 0600))
+	reader, err := newRotateReader(zap.NewNop(), storage, ReaderCfg{
+		FileList: map[string]int64{listed: 4},
+	})
+	require.NoError(t, err)
+	defer reader.Close()
+	got, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, "keep", string(got))
+}
+
+func TestWaitOnEOFMissingListedFile(t *testing.T) {
+	storage, err := NewStorage(t.TempDir())
+	require.NoError(t, err)
+	defer storage.Close()
+	reader, err := newRotateReader(zap.NewNop(), storage, ReaderCfg{
+		WaitOnEOF: true,
+		FileList:  map[string]int64{"traffic-2026-12-16T12-00-00.log": 4},
+	})
+	require.NoError(t, err)
+	defer reader.Close()
+	result := make(chan error, 1)
+	var wg waitgroup.WaitGroup
+	wg.Run(func() {
+		_, err := reader.Read(make([]byte, 4))
+		result <- err
+	}, nil)
+	select {
+	case err = <-result:
+		require.ErrorIs(t, err, ErrReadTraffic)
+		require.ErrorContains(t, err, "missing")
+	case <-time.After(time.Second):
+		t.Error("missing listed file was hidden by WaitOnEOF")
+	}
+	require.NoError(t, reader.Close())
+	wg.Wait()
 }
 
 func TestBrokenFileReturnsError(t *testing.T) {

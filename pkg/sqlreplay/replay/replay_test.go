@@ -4,6 +4,7 @@
 package replay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,12 +14,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/lib/util/logger"
@@ -374,10 +377,11 @@ func TestLoadEncryptionKey(t *testing.T) {
 	storage, err := store.NewStorage(dir)
 	require.NoError(t, err)
 	defer storage.Close()
-	require.NoError(t, meta.Write(storage))
 	keyFile := filepath.Join(dir, "encryption")
 	key := make([]byte, 32)
 	require.NoError(t, os.WriteFile(keyFile, key, 0600))
+	require.NoError(t, meta.Sign(key))
+	require.NoError(t, meta.Write(storage))
 	now := time.Now()
 
 	tests := []struct {
@@ -419,6 +423,324 @@ func TestLoadEncryptionKey(t *testing.T) {
 			replay.Unlock()
 			replay.Close()
 		}
+	}
+}
+
+func TestPlaintextMetaFileList(t *testing.T) {
+	dir := t.TempDir()
+	storage, err := store.NewStorage(dir)
+	require.NoError(t, err)
+	defer storage.Close()
+	key := make([]byte, 32)
+	keyFile := filepath.Join(t.TempDir(), "key")
+	require.NoError(t, os.WriteFile(keyFile, key, 0600))
+	meta := store.NewMeta(time.Second, 1, 0, "")
+	require.NoError(t, meta.Sign(key))
+	require.NoError(t, meta.Write(storage))
+	// The signed list is empty, so the extra file is skipped while reading.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "traffic-2026-12-16T12-00-00.log"), []byte("extra"), 0600))
+	r := NewReplay(zap.NewNop(), id.NewIDManager())
+	r.cfg = ReplayConfig{KeyFile: keyFile}
+	r.storages = []storeapi.Storage{storage}
+	require.NoError(t, r.loadTrafficMeta())
+	require.NotNil(t, r.trafficFiles)
+	require.Empty(t, r.trafficFiles)
+	reader, err := store.NewReader(zap.NewNop(), storage, store.ReaderCfg{FileList: r.trafficFiles})
+	require.NoError(t, err)
+	buf := make([]byte, 8)
+	_, _, err = reader.Read(buf)
+	require.ErrorIs(t, err, io.EOF)
+	reader.Close()
+}
+
+func TestRejectUnauthenticatedMeta(t *testing.T) {
+	dir := t.TempDir()
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	keyFile := filepath.Join(dir, "encryption")
+	require.NoError(t, os.WriteFile(keyFile, key, 0600))
+	storage, err := store.NewStorage(dir)
+	require.NoError(t, err)
+	defer storage.Close()
+
+	unsigned := store.NewMeta(time.Second, 1, 0, "")
+	require.NoError(t, unsigned.Write(storage))
+	cfg := ReplayConfig{
+		Input:           dir,
+		Username:        "u1",
+		StartTime:       time.Now(),
+		KeyFile:         keyFile,
+		DryRun:          true,
+		PSCloseStrategy: cmd.PSCloseStrategyDirected,
+		readers:         []cmd.LineReader{newMockNormalLoader()},
+	}
+	replay := NewReplay(zap.NewNop(), id.NewIDManager())
+	err = replay.Start(cfg, nil, nil, &backend.BCConfig{})
+	require.ErrorContains(t, err, "no authentication tag")
+
+	unsigned.EncryptMethod = "unknown"
+	require.NoError(t, unsigned.Write(storage))
+	err = replay.Start(cfg, nil, nil, &backend.BCConfig{})
+	require.ErrorContains(t, err, "unsupported encrypt method")
+
+	signed := store.NewMeta(time.Second, 1, 0, store.EncryptAesGCM)
+	require.NoError(t, signed.Sign(key))
+	signed.EncryptMethod = ""
+	require.NoError(t, signed.Write(storage))
+	err = replay.Start(cfg, nil, nil, &backend.BCConfig{})
+	require.ErrorContains(t, err, "authentication failed")
+
+	// A key is configured, so an unsigned meta is rejected. There is no plaintext override.
+	plain := store.NewMeta(time.Second, 1, 0, "")
+	require.NoError(t, plain.Write(storage))
+	err = replay.Start(cfg, nil, nil, &backend.BCConfig{})
+	require.ErrorContains(t, err, "no authentication tag")
+
+	encrypted := store.NewMeta(time.Second, 1, 0, store.EncryptAesGCM)
+	require.NoError(t, encrypted.Sign(key))
+	require.NoError(t, encrypted.Write(storage))
+	// Each replay owns its reader; a buffered decoder may still be exiting.
+	cfg.readers = []cmd.LineReader{newMockNormalLoader()}
+	replay = NewReplay(zap.NewNop(), id.NewIDManager())
+	err = replay.Start(cfg, nil, nil, &backend.BCConfig{})
+	require.NoError(t, err)
+	replay.Lock()
+	require.Equal(t, key, replay.cfg.encryptionKey)
+	require.Equal(t, store.EncryptAesGCM, replay.meta.EncryptMethod)
+	replay.Unlock()
+	replay.Close()
+}
+
+func writeNativeCapture(t *testing.T, dir, method string, key []byte, queries ...string) *store.Meta {
+	t.Helper()
+	storage, err := store.NewStorage(dir)
+	require.NoError(t, err)
+	defer storage.Close()
+	writer, err := store.NewWriter(zap.NewNop(), storage, store.WriterCfg{
+		EncryptionMethod: method, EncryptionKey: key, FileSize: 1,
+	})
+	require.NoError(t, err)
+	for i, query := range queries {
+		var buf bytes.Buffer
+		command := cmd.NewCommand(append([]byte{pnet.ComQuery.Byte()}, []byte(query)...), time.Now(), uint64(i+1))
+		require.NoError(t, cmd.NewNativeEncoder().Encode(command, &buf))
+		_, err = writer.Write(buf.Bytes())
+		require.NoError(t, err)
+	}
+	require.NoError(t, writer.Close())
+	meta := store.NewMeta(time.Second, uint64(len(queries)), 0, method)
+	meta.Files = writer.(interface{ WrittenFiles() []store.FileInfo }).WrittenFiles()
+	require.NoError(t, meta.Sign(key))
+	require.NoError(t, meta.Write(storage))
+	return meta
+}
+
+func TestIgnoreErrorsRejectsBrokenCapture(t *testing.T) {
+	for _, bufSize := range []int{0, 100} {
+		for _, damage := range []string{"size", "missing", "authentication"} {
+			t.Run(fmt.Sprintf("%s/buffer=%d", damage, bufSize), func(t *testing.T) {
+				dir := t.TempDir()
+				key := bytes.Repeat([]byte{1}, 32)
+				keyFile := filepath.Join(t.TempDir(), "key")
+				require.NoError(t, os.WriteFile(keyFile, key, 0600))
+				meta := writeNativeCapture(t, dir, store.EncryptAesGCM, key, "select 1", "select 2")
+				require.Len(t, meta.Files, 2)
+				first := filepath.Join(dir, meta.Files[0].Name)
+				switch damage {
+				case "size":
+					require.NoError(t, os.WriteFile(first, []byte("short"), 0600))
+				case "missing":
+					require.NoError(t, os.Remove(first))
+				case "authentication":
+					second := filepath.Join(dir, meta.Files[1].Name)
+					raw, err := os.ReadFile(second)
+					require.NoError(t, err)
+					raw[len(raw)/2] ^= 1
+					require.NoError(t, os.WriteFile(second, raw, 0600))
+				}
+				r := NewReplay(zap.NewNop(), id.NewIDManager())
+				defer r.Close()
+				require.NoError(t, r.Start(ReplayConfig{
+					Input: dir, KeyFile: keyFile, StartTime: time.Now(), DryRun: true,
+					Format: cmd.FormatNative, PSCloseStrategy: cmd.PSCloseStrategyDirected,
+					IgnoreErrs: true, BufSize: bufSize,
+				}, nil, nil, &backend.BCConfig{}))
+				require.Eventually(t, func() bool {
+					_, _, _, _, done, _ := r.Progress()
+					return done
+				}, 2*time.Second, time.Millisecond)
+				r.Wait()
+				require.ErrorIs(t, r.err, store.ErrReadTraffic)
+				require.NotErrorIs(t, r.err, io.EOF)
+			})
+		}
+	}
+}
+
+func TestDynamicInputAuthenticatesEachCapture(t *testing.T) {
+	parent := t.TempDir()
+	key := bytes.Repeat([]byte{2}, 32)
+	keyFile := filepath.Join(t.TempDir(), "key")
+	require.NoError(t, os.WriteFile(keyFile, key, 0600))
+	encryptedDir := filepath.Join(parent, "capture-encrypted")
+	writeNativeCapture(t, encryptedDir, store.EncryptAesGCM, key, "select 1")
+	plainDir := filepath.Join(parent, "capture-plaintext")
+	meta := writeNativeCapture(t, plainDir, "", key, "select 2")
+	// Both readers must use their own method and signed list, ignoring extras.
+	for _, dir := range []string{encryptedDir, plainDir} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "traffic-2099-01-01T00-00-00.log"), []byte("unlisted"), 0600))
+	}
+	for _, corruptMeta := range []bool{false, true} {
+		t.Run(fmt.Sprintf("corrupt=%t", corruptMeta), func(t *testing.T) {
+			if corruptMeta {
+				storage, err := store.NewStorage(plainDir)
+				require.NoError(t, err)
+				meta.Cmds++
+				require.NoError(t, meta.Write(storage))
+				storage.Close()
+			}
+			r := NewReplay(zap.NewNop(), id.NewIDManager())
+			defer r.Close()
+			require.NoError(t, r.Start(ReplayConfig{
+				Input: filepath.Join(parent, "capture-"), KeyFile: keyFile,
+				StartTime: time.Now(), DryRun: true, DynamicInput: true, ReplayerCount: 1,
+				Format: cmd.FormatNative, PSCloseStrategy: cmd.PSCloseStrategyDirected,
+			}, nil, nil, &backend.BCConfig{}))
+			require.Eventually(t, func() bool {
+				_, _, _, _, done, _ := r.Progress()
+				return done
+			}, 2*time.Second, time.Millisecond)
+			r.Wait()
+			if corruptMeta {
+				require.ErrorIs(t, r.err, store.ErrReadTraffic)
+				require.ErrorContains(t, r.err, "authentication failed")
+			} else {
+				require.NoError(t, r.err)
+				require.Equal(t, uint64(2), r.replayStats.ReplayedCmds.Load())
+			}
+		})
+	}
+}
+
+func TestDynamicInputWaitsForMeta(t *testing.T) {
+	for _, completedSibling := range []bool{false, true} {
+		t.Run(fmt.Sprintf("completed_sibling=%t", completedSibling), func(t *testing.T) {
+			parent := t.TempDir()
+			dir := filepath.Join(parent, "capture-pending")
+			key := bytes.Repeat([]byte{3}, 32)
+			keyFile := filepath.Join(t.TempDir(), "key")
+			require.NoError(t, os.WriteFile(keyFile, key, 0600))
+			var completed uint64
+			if completedSibling {
+				writeNativeCapture(t, filepath.Join(parent, "capture-completed"), store.EncryptAesGCM, key, "select 1")
+				completed = 1
+			}
+			meta := writeNativeCapture(t, dir, store.EncryptAesGCM, key, "select 2")
+			require.NoError(t, os.Remove(filepath.Join(dir, "meta")))
+			r := NewReplay(zap.NewNop(), id.NewIDManager())
+			defer r.Close()
+			require.NoError(t, r.Start(ReplayConfig{
+				Input: filepath.Join(parent, "capture-"), KeyFile: keyFile,
+				StartTime: time.Now(), DryRun: true, DynamicInput: true, ReplayerCount: 1, BufSize: 100,
+				Format: cmd.FormatNative, PSCloseStrategy: cmd.PSCloseStrategyDirected,
+			}, nil, nil, &backend.BCConfig{}))
+			require.Eventually(t, func() bool { return r.replayStats.ReplayedCmds.Load() == completed }, time.Second, time.Millisecond)
+			require.Never(t, func() bool {
+				_, _, _, _, done, _ := r.Progress()
+				return done || r.replayStats.ReplayedCmds.Load() > completed
+			}, 50*time.Millisecond, time.Millisecond)
+			storage, err := store.NewStorage(dir)
+			require.NoError(t, err)
+			require.NoError(t, meta.Write(storage))
+			storage.Close()
+			require.Eventually(t, func() bool {
+				_, _, _, _, done, _ := r.Progress()
+				return done
+			}, 6*time.Second, time.Millisecond)
+			r.Wait()
+			require.NoError(t, r.err)
+			require.Equal(t, completed+1, r.replayStats.ReplayedCmds.Load())
+		})
+	}
+}
+
+func TestDynamicInputWithoutAssignedDirectory(t *testing.T) {
+	r := NewReplay(zap.NewNop(), id.NewIDManager())
+	defer r.Close()
+	require.NoError(t, r.Start(ReplayConfig{
+		Input: filepath.Join(t.TempDir(), "capture-"), StartTime: time.Now(),
+		DryRun: true, DynamicInput: true, ReplayerCount: 1,
+		Format: cmd.FormatAuditLogPlugin, PSCloseStrategy: cmd.PSCloseStrategyDirected,
+	}, nil, nil, &backend.BCConfig{}))
+	require.Eventually(t, func() bool {
+		_, _, _, _, done, _ := r.Progress()
+		return done
+	}, time.Second, time.Millisecond)
+	r.Wait()
+	require.NoError(t, r.err)
+	require.Zero(t, r.replayStats.ReplayedCmds.Load())
+}
+
+func countFileScanners() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return bytes.Count(buf[:n], []byte("/store.(*rotateReader).openFileLoop("))
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+func TestDynamicInputClosesReaders(t *testing.T) {
+	for _, setupFailure := range []bool{true, false} {
+		t.Run(fmt.Sprintf("setup_failure=%t", setupFailure), func(t *testing.T) {
+			parent := t.TempDir()
+			dir := filepath.Join(parent, "capture-a")
+			key := bytes.Repeat([]byte{4}, 32)
+			keyFile := filepath.Join(t.TempDir(), "key")
+			require.NoError(t, os.WriteFile(keyFile, key, 0600))
+			meta := writeNativeCapture(t, dir, "", key, "select 1")
+			data, err := os.ReadFile(filepath.Join(dir, meta.Files[0].Name))
+			require.NoError(t, err)
+			for i := range 10 {
+				name := fmt.Sprintf("traffic-2099-01-01T00-00-%02d.log", i)
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), data, 0600))
+				meta.Files = append(meta.Files, store.FileInfo{Name: name, Size: int64(len(data))})
+			}
+			require.NoError(t, meta.Sign(key))
+			storage, err := store.NewStorage(dir)
+			require.NoError(t, err)
+			require.NoError(t, meta.Write(storage))
+			storage.Close()
+			if setupFailure {
+				dirB := filepath.Join(parent, "capture-b")
+				writeNativeCapture(t, dirB, "", bytes.Repeat([]byte{5}, 32), "select 2")
+			}
+			scanners := countFileScanners()
+			r := NewReplay(zap.NewNop(), id.NewIDManager())
+			defer r.Close()
+			require.NoError(t, r.Start(ReplayConfig{
+				Input: filepath.Join(parent, "capture-"), KeyFile: keyFile,
+				StartTime: time.Now(), DryRun: true, DynamicInput: true, ReplayerCount: 1,
+				Format: cmd.FormatNative, PSCloseStrategy: cmd.PSCloseStrategyDirected, WaitOnEOF: true,
+			}, nil, nil, &backend.BCConfig{}))
+			if setupFailure {
+				require.Eventually(t, func() bool {
+					_, _, _, _, done, _ := r.Progress()
+					return done
+				}, time.Second, time.Millisecond)
+				r.Wait()
+				require.ErrorContains(t, r.err, "authentication failed")
+			} else {
+				require.Eventually(t, func() bool { return r.replayStats.ReplayedCmds.Load() > 0 }, time.Second, time.Millisecond)
+				r.Stop(nil, false)
+			}
+			require.Eventually(t, func() bool { return countFileScanners() <= scanners }, time.Second, time.Millisecond,
+				"dynamic readers retained file scanner goroutines")
+		})
 	}
 }
 

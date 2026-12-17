@@ -364,7 +364,23 @@ func TestReadOnly(t *testing.T) {
 			readOnly: true,
 		},
 		{
+			cmd:      pnet.ComInitDB,
+			readOnly: true,
+		},
+		{
+			cmd:      pnet.ComPing,
+			readOnly: true,
+		},
+		{
 			cmd:      pnet.ComCreateDB,
+			readOnly: false,
+		},
+		{
+			cmd:      pnet.ComProcessKill,
+			readOnly: false,
+		},
+		{
+			cmd:      pnet.Command(0xfe),
 			readOnly: false,
 		},
 	}

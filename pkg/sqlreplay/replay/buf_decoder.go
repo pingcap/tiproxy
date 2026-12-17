@@ -9,6 +9,7 @@ import (
 
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/cmd"
+	"github.com/pingcap/tiproxy/pkg/sqlreplay/store"
 )
 
 var _ decoder = (*bufferedDecoder)(nil)
@@ -41,15 +42,14 @@ func newBufferedDecoder(ctx context.Context, decoder decoder, bufSize int, ignor
 func (d *bufferedDecoder) fillBuffer() {
 	defer close(d.ch)
 
-	for {
+	for d.ctx.Err() == nil {
 		cmd, err := d.decoder.Decode()
 		if err != nil {
 			d.err = err
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if !d.ignoreErrs {
-				break
+			// Only command errors can be skipped. File failures cannot advance
+			// the decoder and must propagate through every buffering layer.
+			if errors.Is(err, io.EOF) || errors.Is(err, store.ErrReadTraffic) || !d.ignoreErrs {
+				return
 			}
 			// If ignoreErrs is true, we just ignore the error and continue.
 			continue
@@ -61,6 +61,7 @@ func (d *bufferedDecoder) fillBuffer() {
 			return
 		}
 	}
+	d.err = d.ctx.Err()
 }
 
 // Decode returns the command with the smallest StartTS from the buffer.
