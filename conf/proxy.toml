@@ -142,12 +142,13 @@ redact-info-log = true
 #   cert = "c.pem"
 #   key = "k.pem"
 #   auto-certs = true # mostly used by tests. It will generate certs if no cert/key is specified.
-# 	rsa-key-size = 4096 # generated RSA keysize if auto-certs is enabled.
+# 	rsa-key-size = 4096 # generated RSA keysize if auto-certs is enabled. Values below 2048 are raised to 2048.
 # 	autocert-expire-duration = "72h" # lifetime of generated certs. Unset means 90 days. Renewed 24h before expiry, or halfway when the lifetime is under 48h.
-#   skip-ca = true
+#   skip-ca = true # client: do not verify the server certificate. Test-only; any peer can impersonate the server.
 #   min-tls-version = "1.2" # minimum TLS version: 1.2 or 1.3
+#   cert-allowed-cn = ["tidb"] # when non-empty, the peer certificate CN must be in this list. Empty does not restrict CN.
 # client object:
-#   1. requires: ca or skip-ca(skip verify server certs)
+#   1. requires: ca or skip-ca. With ca, the server certificate chain and SAN are checked against the TLS server name. SQL uses the backend IP; PD and status HTTP use the host in that address. skip-ca skips those checks and is for tests only.
 #   2. optionally: cert/key will be used if server asks, i.e. server-side client verification
 #   3. useless/forbid: auto-certs
 # server object:

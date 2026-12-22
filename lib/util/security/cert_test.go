@@ -508,6 +508,12 @@ func TestCertPool(t *testing.T) {
 
 func connectWithTLS(ctls, stls *tls.Config) (clientErr, serverErr error) {
 	client, server := net.Pipe()
+	if ctls != nil && ctls.ServerName == "" {
+		cloned := ctls.Clone()
+		// Generated test certificates include 127.0.0.1 and no DNS SAN.
+		cloned.ServerName = "127.0.0.1"
+		ctls = cloned
+	}
 	var wg waitgroup.WaitGroup
 	wg.Run(func() {
 		tlsConn := tls.Client(client, ctls)
@@ -592,4 +598,40 @@ func TestCommonName(t *testing.T) {
 			require.Error(t, serverErr, "case %d", i)
 		}
 	}
+}
+
+func TestClientVerifiesServerNameAndCN(t *testing.T) {
+	tmpdir := t.TempDir()
+	lg, _ := logger.CreateLoggerForTest(t)
+	certPath := filepath.Join(tmpdir, "cert")
+	keyPath := filepath.Join(tmpdir, "key")
+	caPath := filepath.Join(tmpdir, "ca")
+	require.NoError(t, CreateTLSCertificates(lg, certPath, keyPath, caPath, 2048, DefaultCertExpiration, "tidb"))
+
+	serverCert := NewCert(true)
+	serverCert.SetConfig(config.TLSConfig{Cert: certPath, Key: keyPath})
+	serverTLS, err := serverCert.Reload(lg)
+	require.NoError(t, err)
+
+	clientCert := NewCert(false)
+	clientCert.SetConfig(config.TLSConfig{CA: caPath, CertAllowedCN: []string{"tidb"}})
+	clientTLS, err := clientCert.Reload(lg)
+	require.NoError(t, err)
+
+	clientErr, serverErr := connectWithTLS(clientTLS, serverTLS)
+	require.NoError(t, clientErr)
+	require.NoError(t, serverErr)
+
+	mismatched := clientTLS.Clone()
+	mismatched.ServerName = "other.example"
+	clientErr, _ = connectWithTLS(mismatched, serverTLS)
+	require.Error(t, clientErr)
+
+	clientCert.SetConfig(config.TLSConfig{CA: caPath, CertAllowedCN: []string{"pd"}})
+	clientTLS, err = clientCert.Reload(lg)
+	require.NoError(t, err)
+	clientErr, _ = connectWithTLS(clientTLS, serverTLS)
+	require.Error(t, clientErr)
+
+	require.Error(t, clientCert.verifyClientPeer(nil, nil))
 }

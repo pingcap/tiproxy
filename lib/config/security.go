@@ -46,7 +46,7 @@ func (s *Security) Check() error {
 		{"security.sql-tls.rsa-key-size", s.SQLTLS.RSAKeySize},
 	}
 	for _, field := range fields {
-		// 0 selects the default size. Values below 1024 are raised to 1024 when the key is generated.
+		// 0 selects the default size. Values below 2048 are raised to 2048 when the key is generated.
 		if field.size < 0 || field.size > MaxRSAKeySize {
 			return errors.Wrapf(ErrInvalidConfigValue, "invalid %s, must be between 0 and %d", field.name, MaxRSAKeySize)
 		}

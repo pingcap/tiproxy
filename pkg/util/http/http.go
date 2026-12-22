@@ -47,6 +47,13 @@ func (client *Client) Get(addr, path string, b backoff.BackOff, timeout time.Dur
 	// http cli is shared in the server, copy cli is to avoid concurrently setting http request timeout
 	cli := *client.cli
 	cli.Timeout = timeout
+	// Reload publishes a new tls.Config. Use it for this request so a rotated
+	// CA is the one that verifies the server name.
+	if base, ok := cli.Transport.(*http.Transport); ok {
+		tr := base.Clone()
+		tr.TLSClientConfig = client.getTLSConfig()
+		cli.Transport = tr
+	}
 	schema := "http"
 	// If the `http.Client.Transport.TLSClientConfig` is nil, it will be set to not nil when first time
 	// calling `http.Client.Get()`. So the url schema decided by `client.getTLSConfig()`, which indicate

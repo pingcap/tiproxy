@@ -4,7 +4,10 @@
 package security
 
 import (
+	"crypto/rsa"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"testing"
 
 	"github.com/pingcap/tiproxy/lib/config"
@@ -66,10 +69,34 @@ func TestBuildClientTLSConfigRejectsMinTLSVersion(t *testing.T) {
 
 func TestRsaSize(t *testing.T) {
 	sizes := []int{0, 512, 1024, 2048, 4096}
+	var previousSerial []byte
 	for _, size := range sizes {
-		_, _, _, err := createTempTLS(size, DefaultCertExpiration, "")
+		certPEM, _, _, err := createTempTLS(size, DefaultCertExpiration, "")
 		require.NoError(t, err)
+		cert := parseCertPEM(t, certPEM)
+		bits := cert.PublicKey.(*rsa.PublicKey).N.BitLen()
+		switch {
+		case size <= 0:
+			require.Equal(t, 4096, bits)
+		case size < minRSAKeySize:
+			require.Equal(t, minRSAKeySize, bits)
+		default:
+			require.Equal(t, size, bits)
+		}
+		require.NotEqual(t, 2019, cert.SerialNumber.Int64())
+		require.NotEqual(t, []byte{1, 2, 3, 4, 6}, cert.SubjectKeyId)
+		require.NotEqual(t, previousSerial, cert.SerialNumber.Bytes())
+		previousSerial = cert.SerialNumber.Bytes()
 	}
 	_, _, _, err := createTempTLS(config.MaxRSAKeySize+1, DefaultCertExpiration, "")
 	require.Error(t, err)
+}
+
+func parseCertPEM(t *testing.T, certPEM []byte) *x509.Certificate {
+	t.Helper()
+	block, _ := pem.Decode(certPEM)
+	require.NotNil(t, block)
+	cert, err := x509.ParseCertificate(block.Bytes)
+	require.NoError(t, err)
+	return cert
 }

@@ -451,6 +451,8 @@ func (auth *Authenticator) writeAuthHandshake(
 		addr := backendIO.RemoteAddr().String()
 		host, _, err := net.SplitHostPort(addr)
 		if err == nil {
+			// Checked against the server certificate SAN. This is the remote
+			// IP of the TCP connection, not the name used to dial it.
 			tcfg.ServerName = host
 		}
 		if err := backendIO.ClientTLSHandshake(tcfg); err != nil {

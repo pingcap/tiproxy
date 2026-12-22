@@ -24,6 +24,10 @@ import (
 
 const DefaultCertExpiration = 24 * 90 * time.Hour
 
+// minRSAKeySize is the smallest modulus auto-certs will generate.
+// Smaller requests are raised so a config cannot mint a 1024-bit key.
+const minRSAKeySize = 2048
+
 func CreateTLSCertificates(logger *zap.Logger, certpath, keypath, capath string, rsaKeySize int, expiration time.Duration, commonName string) error {
 	logger = logger.With(zap.String("cert", certpath), zap.String("key", keypath), zap.String("ca", capath), zap.Int("rsaKeySize", rsaKeySize))
 
@@ -81,13 +85,22 @@ func createTempTLS(rsaKeySize int, expiration time.Duration, commonName string) 
 	}
 	if rsaKeySize <= 0 {
 		rsaKeySize = 4096
-	} else if rsaKeySize < 1024 {
-		rsaKeySize = 1024
+	} else if rsaKeySize < minRSAKeySize {
+		rsaKeySize = minRSAKeySize
 	}
 
+	caSerial, err := randomSerialNumber()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	caKeyID, err := randomSubjectKeyID()
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	// set up our CA certificate
 	ca := &x509.Certificate{
-		SerialNumber: big.NewInt(2019),
+		SerialNumber: caSerial,
+		SubjectKeyId: caKeyID,
 		Subject: pkix.Name{
 			Organization:  []string{"Company, INC."},
 			Country:       []string{"US"},
@@ -125,9 +138,17 @@ func createTempTLS(rsaKeySize int, expiration time.Duration, commonName string) 
 		return nil, nil, nil, err
 	}
 
+	certSerial, err := randomSerialNumber()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	certKeyID, err := randomSubjectKeyID()
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	// set up our server certificate
 	cert := &x509.Certificate{
-		SerialNumber: big.NewInt(2019),
+		SerialNumber: certSerial,
 		Subject: pkix.Name{
 			Organization:  []string{"Company, INC."},
 			Country:       []string{"US"},
@@ -140,7 +161,7 @@ func createTempTLS(rsaKeySize int, expiration time.Duration, commonName string) 
 		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
 		NotBefore:    time.Now(),
 		NotAfter:     time.Now().Add(expiration),
-		SubjectKeyId: []byte{1, 2, 3, 4, 6},
+		SubjectKeyId: certKeyID,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 	}
@@ -172,6 +193,26 @@ func createTempTLS(rsaKeySize int, expiration time.Duration, commonName string) 
 	}
 
 	return certPEM.Bytes(), keyPEM.Bytes(), caPEM.Bytes(), nil
+}
+
+func randomSerialNumber() (*big.Int, error) {
+	limit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, limit)
+	if err != nil {
+		return nil, err
+	}
+	if serial.Sign() == 0 {
+		serial = big.NewInt(1)
+	}
+	return serial, nil
+}
+
+func randomSubjectKeyID() ([]byte, error) {
+	id := make([]byte, 20)
+	if _, err := rand.Read(id); err != nil {
+		return nil, err
+	}
+	return id, nil
 }
 
 // CreateTLSConfigForTest is from https://gist.github.com/shaneutt/5e1995295cff6721c89a71d13a71c251.
@@ -212,7 +253,7 @@ func BuildClientTLSConfig(logger *zap.Logger, cfg config.TLSConfig) (*tls.Config
 	}
 	if !cfg.HasCA() {
 		if cfg.SkipCA {
-			// still enable TLS without verify server certs
+			logger.Warn("skip-ca disables server certificate verification; any peer can impersonate the server. Use this only in tests")
 			return &tls.Config{
 				InsecureSkipVerify: true,
 				MinVersion:         minVer,

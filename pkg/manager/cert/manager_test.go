@@ -70,6 +70,12 @@ func writeKubeletSecretVersion(t *testing.T, volumeDir, version string, files ma
 
 func connectWithTLS(ctls, stls *tls.Config) (clientErr, serverErr error) {
 	client, server := net.Pipe()
+	if ctls != nil && ctls.ServerName == "" {
+		cloned := ctls.Clone()
+		// Generated test certificates include 127.0.0.1 and no DNS SAN.
+		cloned.ServerName = "127.0.0.1"
+		ctls = cloned
+	}
 	var wg waitgroup.WaitGroup
 	wg.Run(func() {
 		tlsConn := tls.Client(client, ctls)
