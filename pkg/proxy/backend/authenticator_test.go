@@ -4,10 +4,13 @@
 package backend
 
 import (
+	"crypto/tls"
 	"encoding/binary"
+	"net"
 	"strings"
 	"testing"
 
+	"github.com/pingcap/tiproxy/lib/util/logger"
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
 	"github.com/stretchr/testify/require"
 )
@@ -319,6 +322,27 @@ func TestEnableTLS(t *testing.T) {
 				cfg.backendConfig.capability |= pnet.ClientSSL
 			},
 			enabled: true,
+		},
+		{
+			// TLS becomes available while the client is logging in.
+			cfg: func(cfg *testConfig) {
+				next := cfg.proxyConfig.backendTLSConfig
+				cfg.proxyConfig.backendTLSConfig = nil
+				var current *tls.Config
+				cfg.proxyConfig.bcConfig.GetBackendTLSConfig = func() *tls.Config { return current }
+				cfg.proxyConfig.handler.handleHandshakeResp = func(ConnContext, *pnet.HandshakeResp) error {
+					current = next
+					return nil
+				}
+			},
+			enabled: true,
+		},
+		{
+			// A nil result from the getter overrides a stale TLS config.
+			cfg: func(cfg *testConfig) {
+				cfg.proxyConfig.bcConfig.GetBackendTLSConfig = func() *tls.Config { return nil }
+			},
+			enabled: false,
 		},
 		{
 			// client enables TLS but backendTLSConfig is nil
@@ -648,4 +672,44 @@ func TestHandshakePacketSizeLimit(t *testing.T) {
 	}, customClientRunner, ts.mb.authenticate, ts.mp.authenticateFirstTime)
 
 	clean()
+}
+
+func TestBackendTLSServerNameUsesDialAddr(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, ln.Close())
+	})
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			accepted <- nil
+			return
+		}
+		accepted <- conn
+	}()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, conn.Close())
+	})
+	backendConn := <-accepted
+	require.NotNil(t, backendConn)
+	t.Cleanup(func() {
+		require.NoError(t, backendConn.Close())
+	})
+
+	lg, _ := logger.CreateLoggerForTest(t)
+	backendIO := pnet.NewPacketIO(conn, lg, pnet.DefaultConnBufferSize, pnet.WithRemoteAddr("tidb.test:4000", conn.RemoteAddr()))
+	host, err := backendTLSServerName(backendIO)
+	require.NoError(t, err)
+	require.Equal(t, "tidb.test", host)
+
+	ipIO := pnet.NewPacketIO(conn, lg, pnet.DefaultConnBufferSize)
+	host, err = backendTLSServerName(ipIO)
+	require.NoError(t, err)
+	require.Equal(t, "127.0.0.1", host)
 }

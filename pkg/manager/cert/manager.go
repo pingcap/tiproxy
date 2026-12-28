@@ -260,8 +260,8 @@ func (cm *CertManager) reload() error {
 	}
 	if tlsConfig, err := cm.clusterTLS.Reload(cm.logger); err != nil {
 		errs = append(errs, err)
-	} else {
-		cm.clusterTLSConfig.Store(tlsConfig)
+	} else if prev := cm.clusterTLSConfig.Swap(tlsConfig); prev != nil && tlsConfig == nil {
+		cm.logger.Warn("cluster TLS disabled on reload, existing TLS clients cannot reconnect to PD until cluster TLS is restored")
 	}
 	if tlsConfig, err := cm.sqlTLS.Reload(cm.logger); err != nil {
 		errs = append(errs, err)

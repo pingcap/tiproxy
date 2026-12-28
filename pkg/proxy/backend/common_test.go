@@ -34,9 +34,10 @@ func newTCPConnSuite(t *testing.T) *tcpConnSuite {
 
 	r := &tcpConnSuite{}
 
-	r.backendListener, err = net.Listen("tcp", "0.0.0.0:0")
+	// Listen on IPv4 loopback so the dial address matches the test certificate SAN.
+	r.backendListener, err = net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	r.proxyListener, err = net.Listen("tcp", "0.0.0.0:0")
+	r.proxyListener, err = net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	r.backendTLSConfig, r.clientTLSConfig, err = security.CreateTLSConfigForTest()
 	require.NoError(t, err)

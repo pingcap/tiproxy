@@ -52,20 +52,22 @@ const SupportedServerCapabilities = pnet.ClientLongPassword | pnet.ClientFoundRo
 
 // Authenticator handshakes with the client and the backend.
 type Authenticator struct {
-	dbname            string // default database name
-	user              string
-	attrs             map[string]string
-	capability        pnet.Capability
-	zstdLevel         int
-	collation         uint8
-	proxyProtocol     bool
-	requireBackendTLS bool
+	dbname              string // default database name
+	user                string
+	attrs               map[string]string
+	capability          pnet.Capability
+	zstdLevel           int
+	collation           uint8
+	proxyProtocol       bool
+	requireBackendTLS   bool
+	getBackendTLSConfig func() *tls.Config
 }
 
 func NewAuthenticator(config *BCConfig) *Authenticator {
 	auth := &Authenticator{
-		proxyProtocol:     config.ProxyProtocol,
-		requireBackendTLS: config.RequireBackendTLS,
+		proxyProtocol:       config.ProxyProtocol,
+		requireBackendTLS:   config.RequireBackendTLS,
+		getBackendTLSConfig: config.GetBackendTLSConfig,
 	}
 	return auth
 }
@@ -428,6 +430,11 @@ func (auth *Authenticator) writeAuthHandshake(
 		resp.Capability |= pnet.ClientConnectAttrs
 	}
 
+	// The CA may rotate during login or routing. Resolve it for each attempt,
+	// including authentication retries and session migration.
+	if auth.getBackendTLSConfig != nil {
+		backendTLSConfig = auth.getBackendTLSConfig()
+	}
 	var pkt []byte
 	var enableTLS bool
 	if auth.requireBackendTLS {
@@ -448,11 +455,13 @@ func (auth *Authenticator) writeAuthHandshake(
 		}
 		// Send TLS / SSL request packet. The server must have supported TLS.
 		tcfg := backendTLSConfig.Clone()
-		addr := backendIO.RemoteAddr().String()
-		host, _, err := net.SplitHostPort(addr)
-		if err == nil {
-			tcfg.ServerName = host
+		host, err := backendTLSServerName(backendIO)
+		if err != nil {
+			return errors.Wrap(err, ErrBackendHandshake)
 		}
+		// PacketIO.RemoteAddr is the dial address. In Kubernetes that is usually
+		// the advertise DNS name, which is what the backend certificate SAN contains.
+		tcfg.ServerName = host
 		if err := backendIO.ClientTLSHandshake(tcfg); err != nil {
 			// tiproxy pp enabled, tidb pp disabled, tls enabled => tls handshake encounters unrecognized packet
 			// tiproxy pp disabled, tidb pp enabled, tls enabled => tls handshake encounters unrecognized packet
@@ -533,4 +542,22 @@ func handleHandshakeError(pktIdx int, packetErr *mysql.MyError) error {
 		}
 	}
 	return errors.Wrap(packetErr, ErrClientAuthFail)
+}
+
+// backendTLSServerName returns the host checked against the backend certificate SAN.
+// Backend PacketIO stores the dial address in RemoteAddr so a DNS name is preserved
+// after the TCP connection resolves it to an IP.
+func backendTLSServerName(backendIO pnet.PacketIO) (string, error) {
+	if backendIO == nil || backendIO.RemoteAddr() == nil {
+		return "", errors.New("backend address is empty")
+	}
+	addr := backendIO.RemoteAddr().String()
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", errors.Wrapf(err, "parse backend address %s", addr)
+	}
+	if host == "" {
+		return "", errors.Errorf("backend address %s has empty host", addr)
+	}
+	return host, nil
 }
