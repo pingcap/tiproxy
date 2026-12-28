@@ -29,11 +29,7 @@ type CertInfo struct {
 	ca          atomic.Pointer[x509.CertPool]
 	cert        atomic.Pointer[tls.Certificate]
 	autoCertExp atomic.Int64
-	// clientTLS is the config handed to callers. Reload keeps this object and
-	// replaces RootCAs so etcd, HTTP, and tests that retained it verify with
-	// the new CA. crypto/tls reads that field when a handshake starts.
-	clientTLS atomic.Pointer[tls.Config]
-	server    bool
+	server      bool
 }
 
 func NewCert(server bool) *CertInfo {
@@ -48,10 +44,10 @@ func (ci *CertInfo) Reload(lg *zap.Logger) (tlsConfig *tls.Config, err error) {
 	// - For CA: customize ClientAuth + VerifyPeerCertificate / GetConfigForClient
 	// Some methods to rotate client config:
 	// - For certs: customize GetClientCertificate
-	// - For CA: keep one tls.Config and replace its RootCAs. Name checks use
-	//   Config.ServerName, which may be an IP. ConnectionState.ServerName omits
-	//   IPs because they are not sent in SNI, so a VerifyConnection callback
-	//   cannot see them.
+	// - For CA: return a new tls.Config. crypto/tls forbids modifying a Config
+	//   after it is used for a handshake. Callers that keep a long-lived client
+	//   must fetch the latest config, or clone it, before the next handshake.
+	//   Name checks use Config.ServerName, which may be an IP.
 	prevExpireTime := ci.getExpireTime()
 	if ci.server {
 		lg = lg.With(zap.String("tls", "server"), zap.Any("cfg", ci.cfg.Load()))
@@ -93,12 +89,8 @@ func (ci *CertInfo) verifyCA(rawCerts [][]byte) error {
 	if len(rawCerts) == 0 {
 		// A server asks for a client certificate only when CA is configured.
 		// RequestClientCert allows the client to send none; RequireAnyClientCert
-		// already rejects that before this callback. The client path rejects a
-		// missing server certificate in verifyClientPeer.
-		if ci.server {
-			return nil
-		}
-		return errors.New("tls: peer certificate is missing")
+		// already rejects that before this callback.
+		return nil
 	}
 
 	certs := make([]*x509.Certificate, len(rawCerts))
@@ -121,6 +113,8 @@ func (ci *CertInfo) verifyCA(rawCerts [][]byte) error {
 	if ci.server {
 		opts.KeyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
 	} else {
+		// this is the default behavior of Verify()
+		// it is not necessary but explicit
 		opts.KeyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
 	}
 	for _, cert := range certs[1:] {
@@ -272,9 +266,6 @@ func (ci *CertInfo) buildClientConfig(lg *zap.Logger) (*tls.Config, error) {
 	}
 
 	if !cfg.HasCA() {
-		// Drop the published config so a later CA is not written onto a
-		// config that no longer verifies.
-		ci.clientTLS.Store(nil)
 		if cfg.SkipCA {
 			// Explicit opt-out. The peer certificate is not checked at all.
 			lg.Warn("skip-ca disables server certificate verification; any peer can impersonate the server. Use this only in tests")
@@ -308,29 +299,21 @@ func (ci *CertInfo) buildClientConfig(lg *zap.Logger) (*tls.Config, error) {
 	}
 
 	// Publish only after the files load. A failed reload must leave the
-	// previous pool in place for callers that still hold clientTLS.
+	// previous certificate and CA in place.
 	ci.ca.Store(certPool)
 	if cert != nil {
 		ci.cert.Store(cert)
 	}
-	// Reuse the object callers already hold. Replacing RootCAs publishes the
-	// new pool to the next handshake. crypto/tls checks Config.ServerName,
-	// including IP addresses.
-	tcfg := ci.clientTLS.Load()
-	if tcfg == nil || tcfg.InsecureSkipVerify {
-		tcfg = &tls.Config{
-			MinVersion:            minVer,
-			GetCertificate:        ci.getCert,
-			GetClientCertificate:  ci.getClientCert,
-			RootCAs:               certPool,
-			VerifyPeerCertificate: ci.verifyClientPeer,
-		}
-		ci.clientTLS.Store(tcfg)
-		return tcfg, nil
-	}
-	tcfg.MinVersion = minVer
-	tcfg.RootCAs = certPool
-	return tcfg, nil
+	// Each reload returns a new Config. crypto/tls reads RootCAs and
+	// MinVersion from the Config used for that handshake, including when
+	// ServerName is an IP address.
+	return &tls.Config{
+		MinVersion:            minVer,
+		GetCertificate:        ci.getCert,
+		GetClientCertificate:  ci.getClientCert,
+		RootCAs:               certPool,
+		VerifyPeerCertificate: ci.verifyClientPeer,
+	}, nil
 }
 
 func autoCertLifetime(raw string) (time.Duration, error) {

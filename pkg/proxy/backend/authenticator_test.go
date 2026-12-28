@@ -5,9 +5,11 @@ package backend
 
 import (
 	"encoding/binary"
+	"net"
 	"strings"
 	"testing"
 
+	"github.com/pingcap/tiproxy/lib/util/logger"
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
 	"github.com/stretchr/testify/require"
 )
@@ -648,4 +650,44 @@ func TestHandshakePacketSizeLimit(t *testing.T) {
 	}, customClientRunner, ts.mb.authenticate, ts.mp.authenticateFirstTime)
 
 	clean()
+}
+
+func TestBackendTLSServerNameUsesDialAddr(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, ln.Close())
+	})
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			accepted <- nil
+			return
+		}
+		accepted <- conn
+	}()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, conn.Close())
+	})
+	backendConn := <-accepted
+	require.NotNil(t, backendConn)
+	t.Cleanup(func() {
+		require.NoError(t, backendConn.Close())
+	})
+
+	lg, _ := logger.CreateLoggerForTest(t)
+	backendIO := pnet.NewPacketIO(conn, lg, pnet.DefaultConnBufferSize, pnet.WithRemoteAddr("tidb.test:4000", conn.RemoteAddr()))
+	host, err := backendTLSServerName(backendIO)
+	require.NoError(t, err)
+	require.Equal(t, "tidb.test", host)
+
+	ipIO := pnet.NewPacketIO(conn, lg, pnet.DefaultConnBufferSize)
+	host, err = backendTLSServerName(ipIO)
+	require.NoError(t, err)
+	require.Equal(t, "127.0.0.1", host)
 }

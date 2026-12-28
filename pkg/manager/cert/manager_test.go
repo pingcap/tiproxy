@@ -338,7 +338,7 @@ func TestRotate(t *testing.T) {
 
 		time.Sleep(150 * time.Millisecond)
 		require.Eventually(t, func() bool {
-			clientErr, serverErr := connectWithTLS(ctls, stls)
+			clientErr, serverErr := connectWithTLS(certMgr.SQLTLS(), certMgr.ServerSQLTLS())
 			if tc.relErrCli != "" {
 				if !strings.Contains(clientErr.Error(), tc.relErrCli) || serverErr == nil {
 					t.Logf("clientErr: %+v, serverErr: %+v\n", clientErr, serverErr)
@@ -508,7 +508,7 @@ func TestReloadByFsnotify(t *testing.T) {
 
 	copyFile(t, caPath2, caPath) // caPath2 is correct
 	require.Eventually(t, func() bool {
-		clientErr, serverErr = connectWithTLS(ctls, stls)
+		clientErr, serverErr = connectWithTLS(certMgr.SQLTLS(), certMgr.ServerSQLTLS())
 		return clientErr == nil && serverErr == nil
 	}, 5*time.Second, 50*time.Millisecond)
 }
@@ -568,7 +568,7 @@ func TestReloadWithoutFsnotify(t *testing.T) {
 
 	copyFile(t, caPath2, caPath) // caPath2 is correct
 	require.Eventually(t, func() bool {
-		clientErr, serverErr = connectWithTLS(ctls, stls)
+		clientErr, serverErr = connectWithTLS(certMgr.SQLTLS(), certMgr.ServerSQLTLS())
 		return clientErr == nil && serverErr == nil
 	}, 5*time.Second, 50*time.Millisecond)
 }
@@ -674,7 +674,7 @@ func TestReloadByFsnotifyAfterChangeCertFile(t *testing.T) {
 	cfg.Security.SQLTLS.CA = caPath3
 	cfgCh <- &cfg
 	require.Eventually(t, func() bool {
-		clientErr, serverErr = connectWithTLS(ctls, stls)
+		clientErr, serverErr = connectWithTLS(certMgr.SQLTLS(), certMgr.ServerSQLTLS())
 		return clientErr != nil && serverErr != nil &&
 			strings.Contains(clientErr.Error(), "certificate signed by unknown authority") &&
 			strings.Contains(serverErr.Error(), "bad certificate")
@@ -682,7 +682,7 @@ func TestReloadByFsnotifyAfterChangeCertFile(t *testing.T) {
 
 	copyFile(t, caPath2, caPath3) // caPath3 becomes correct; success depends on the new watch entry taking effect.
 	require.Eventually(t, func() bool {
-		clientErr, serverErr = connectWithTLS(ctls, stls)
+		clientErr, serverErr = connectWithTLS(certMgr.SQLTLS(), certMgr.ServerSQLTLS())
 		return clientErr == nil && serverErr == nil
 	}, 5*time.Second, 50*time.Millisecond)
 }

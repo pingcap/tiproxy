@@ -80,6 +80,10 @@ func CreateTLSCertificates(logger *zap.Logger, certpath, keypath, capath string,
 }
 
 func createTempTLS(rsaKeySize int, expiration time.Duration, commonName string) ([]byte, []byte, []byte, error) {
+	return createTempTLSWithSAN(rsaKeySize, expiration, commonName, nil, []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback})
+}
+
+func createTempTLSWithSAN(rsaKeySize int, expiration time.Duration, commonName string, dnsNames []string, ips []net.IP) ([]byte, []byte, []byte, error) {
 	if rsaKeySize > config.MaxRSAKeySize {
 		return nil, nil, nil, errors.Errorf("rsa key size %d exceeds maximum %d", rsaKeySize, config.MaxRSAKeySize)
 	}
@@ -158,7 +162,8 @@ func createTempTLS(rsaKeySize int, expiration time.Duration, commonName string) 
 			PostalCode:    []string{"94016"},
 			CommonName:    commonName,
 		},
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+		DNSNames:     dnsNames,
+		IPAddresses:  ips,
 		NotBefore:    time.Now(),
 		NotAfter:     time.Now().Add(expiration),
 		SubjectKeyId: certKeyID,

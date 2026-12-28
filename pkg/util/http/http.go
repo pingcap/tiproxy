@@ -48,7 +48,7 @@ func (client *Client) Get(addr, path string, b backoff.BackOff, timeout time.Dur
 	cli := *client.cli
 	cli.Timeout = timeout
 	// Reload publishes a new tls.Config. Use it for this request so a rotated
-	// CA is the one that verifies the server name.
+	// CA and server-name check use the current trust roots.
 	if base, ok := cli.Transport.(*http.Transport); ok {
 		tr := base.Clone()
 		tr.TLSClientConfig = client.getTLSConfig()

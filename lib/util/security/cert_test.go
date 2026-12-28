@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -634,4 +636,149 @@ func TestClientVerifiesServerNameAndCN(t *testing.T) {
 	require.Error(t, clientErr)
 
 	require.Error(t, clientCert.verifyClientPeer(nil, nil))
+}
+
+func TestClientReloadPublishesNewConfig(t *testing.T) {
+	tmpdir := t.TempDir()
+	lg, _ := logger.CreateLoggerForTest(t)
+	certPath1 := filepath.Join(tmpdir, "c1", "cert")
+	keyPath1 := filepath.Join(tmpdir, "c1", "key")
+	caPath1 := filepath.Join(tmpdir, "c1", "ca")
+	certPath2 := filepath.Join(tmpdir, "c2", "cert")
+	keyPath2 := filepath.Join(tmpdir, "c2", "key")
+	caPath2 := filepath.Join(tmpdir, "c2", "ca")
+	caPath := filepath.Join(tmpdir, "ca")
+	require.NoError(t, CreateTLSCertificates(lg, certPath1, keyPath1, caPath1, 2048, DefaultCertExpiration, ""))
+	require.NoError(t, CreateTLSCertificates(lg, certPath2, keyPath2, caPath2, 2048, DefaultCertExpiration, ""))
+	require.NoError(t, os.WriteFile(caPath, mustReadFile(t, caPath1), 0600))
+
+	serverCert := NewCert(true)
+	serverCert.SetConfig(config.TLSConfig{Cert: certPath1, Key: keyPath1})
+	serverTLS, err := serverCert.Reload(lg)
+	require.NoError(t, err)
+
+	clientCert := NewCert(false)
+	clientCert.SetConfig(config.TLSConfig{CA: caPath})
+	oldTLS, err := clientCert.Reload(lg)
+	require.NoError(t, err)
+	clientErr, serverErr := connectWithTLS(oldTLS, serverTLS)
+	require.NoError(t, clientErr)
+	require.NoError(t, serverErr)
+
+	require.NoError(t, os.WriteFile(caPath, mustReadFile(t, caPath2), 0600))
+	newTLS, err := clientCert.Reload(lg)
+	require.NoError(t, err)
+	require.NotSame(t, oldTLS, newTLS)
+
+	clientErr, serverErr = connectWithTLS(oldTLS, serverTLS)
+	require.NoError(t, clientErr)
+	require.NoError(t, serverErr)
+	clientErr, _ = connectWithTLS(newTLS, serverTLS)
+	require.Error(t, clientErr)
+
+	serverCert.SetConfig(config.TLSConfig{Cert: certPath2, Key: keyPath2})
+	serverTLS, err = serverCert.Reload(lg)
+	require.NoError(t, err)
+	clientErr, serverErr = connectWithTLS(newTLS, serverTLS)
+	require.NoError(t, clientErr)
+	require.NoError(t, serverErr)
+	clientErr, _ = connectWithTLS(oldTLS, serverTLS)
+	require.Error(t, clientErr)
+}
+
+func TestClientVerifiesDNSSAN(t *testing.T) {
+	tmpdir := t.TempDir()
+	lg, _ := logger.CreateLoggerForTest(t)
+	certPEM, keyPEM, caPEM, err := createTempTLSWithSAN(2048, DefaultCertExpiration, "tidb", []string{"tidb.test"}, nil)
+	require.NoError(t, err)
+	certPath := filepath.Join(tmpdir, "cert")
+	keyPath := filepath.Join(tmpdir, "key")
+	caPath := filepath.Join(tmpdir, "ca")
+	require.NoError(t, os.WriteFile(certPath, certPEM, 0600))
+	require.NoError(t, os.WriteFile(keyPath, keyPEM, 0600))
+	require.NoError(t, os.WriteFile(caPath, caPEM, 0600))
+
+	serverCert := NewCert(true)
+	serverCert.SetConfig(config.TLSConfig{Cert: certPath, Key: keyPath})
+	serverTLS, err := serverCert.Reload(lg)
+	require.NoError(t, err)
+
+	clientCert := NewCert(false)
+	clientCert.SetConfig(config.TLSConfig{CA: caPath})
+	clientTLS, err := clientCert.Reload(lg)
+	require.NoError(t, err)
+
+	matched := clientTLS.Clone()
+	matched.ServerName = "tidb.test"
+	clientErr, serverErr := connectWithTLS(matched, serverTLS)
+	require.NoError(t, clientErr)
+	require.NoError(t, serverErr)
+
+	ipOnly := clientTLS.Clone()
+	ipOnly.ServerName = "127.0.0.1"
+	clientErr, _ = connectWithTLS(ipOnly, serverTLS)
+	require.Error(t, clientErr)
+}
+
+func TestClientConfigReloadConcurrentHandshake(t *testing.T) {
+	tmpdir := t.TempDir()
+	lg, _ := logger.CreateLoggerForTest(t)
+	certPath := filepath.Join(tmpdir, "cert")
+	keyPath := filepath.Join(tmpdir, "key")
+	caPath := filepath.Join(tmpdir, "ca")
+	require.NoError(t, CreateTLSCertificates(lg, certPath, keyPath, caPath, 2048, DefaultCertExpiration, ""))
+
+	serverCert := NewCert(true)
+	serverCert.SetConfig(config.TLSConfig{Cert: certPath, Key: keyPath})
+	serverTLS, err := serverCert.Reload(lg)
+	require.NoError(t, err)
+
+	clientCert := NewCert(false)
+	clientCert.SetConfig(config.TLSConfig{CA: caPath})
+	_, err = clientCert.Reload(lg)
+	require.NoError(t, err)
+
+	current := &atomicConfig{}
+	cfg, err := clientCert.Reload(lg)
+	require.NoError(t, err)
+	current.Store(cfg)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			next, err := clientCert.Reload(lg)
+			require.NoError(t, err)
+			current.Store(next)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			clientErr, serverErr := connectWithTLS(current.Load(), serverTLS)
+			require.NoError(t, clientErr)
+			require.NoError(t, serverErr)
+		}
+	}()
+	wg.Wait()
+}
+
+type atomicConfig struct {
+	cfg atomic.Pointer[tls.Config]
+}
+
+func (c *atomicConfig) Store(cfg *tls.Config) {
+	c.cfg.Store(cfg)
+}
+
+func (c *atomicConfig) Load() *tls.Config {
+	return c.cfg.Load()
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return data
 }

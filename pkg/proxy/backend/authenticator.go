@@ -448,13 +448,13 @@ func (auth *Authenticator) writeAuthHandshake(
 		}
 		// Send TLS / SSL request packet. The server must have supported TLS.
 		tcfg := backendTLSConfig.Clone()
-		addr := backendIO.RemoteAddr().String()
-		host, _, err := net.SplitHostPort(addr)
-		if err == nil {
-			// Checked against the server certificate SAN. This is the remote
-			// IP of the TCP connection, not the name used to dial it.
-			tcfg.ServerName = host
+		host, err := backendTLSServerName(backendIO)
+		if err != nil {
+			return errors.Wrap(err, ErrBackendHandshake)
 		}
+		// PacketIO.RemoteAddr is the dial address. In Kubernetes that is usually
+		// the advertise DNS name, which is what the backend certificate SAN contains.
+		tcfg.ServerName = host
 		if err := backendIO.ClientTLSHandshake(tcfg); err != nil {
 			// tiproxy pp enabled, tidb pp disabled, tls enabled => tls handshake encounters unrecognized packet
 			// tiproxy pp disabled, tidb pp enabled, tls enabled => tls handshake encounters unrecognized packet
@@ -535,4 +535,22 @@ func handleHandshakeError(pktIdx int, packetErr *mysql.MyError) error {
 		}
 	}
 	return errors.Wrap(packetErr, ErrClientAuthFail)
+}
+
+// backendTLSServerName returns the host checked against the backend certificate SAN.
+// Backend PacketIO stores the dial address in RemoteAddr so a DNS name is preserved
+// after the TCP connection resolves it to an IP.
+func backendTLSServerName(backendIO pnet.PacketIO) (string, error) {
+	if backendIO == nil || backendIO.RemoteAddr() == nil {
+		return "", errors.New("backend address is empty")
+	}
+	addr := backendIO.RemoteAddr().String()
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", errors.Wrapf(err, "parse backend address %s", addr)
+	}
+	if host == "" {
+		return "", errors.Errorf("backend address %s has empty host", addr)
+	}
+	return host, nil
 }
