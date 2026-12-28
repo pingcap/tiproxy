@@ -735,12 +735,9 @@ func (r *replay) readTrafficMeta(storage storeapi.Storage) (store.Meta, store.Re
 		return meta, cfg, errors.Errorf("unsupported encrypt method in traffic meta: %s", meta.EncryptMethod)
 	}
 	if r.cfg.KeyFile != "" {
-		key, err := store.ReadEncryptionKeyFile(r.cfg.KeyFile)
+		key, err := store.FindEncryptionKey(meta, r.cfg.KeyFile, r.cfg.PreviousKeyFiles)
 		if err != nil {
 			return meta, cfg, errors.Wrapf(err, "failed to load encryption key")
-		}
-		if err := meta.VerifyMAC(key); err != nil {
-			return meta, cfg, err
 		}
 		cfg.FileList, err = store.IndexTrafficFiles(meta.Files)
 		if err != nil {

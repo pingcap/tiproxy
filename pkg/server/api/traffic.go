@@ -4,6 +4,7 @@
 package api
 
 import (
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -110,10 +111,15 @@ func (h *Server) TrafficReplay(c *gin.Context) {
 	}
 	cfg.Username = c.PostForm("username")
 	cfg.Password = c.PostForm("password")
+	if cfg.Password != "" && !replayPasswordTransportOK(c.Request) {
+		c.String(http.StatusBadRequest, "traffic replay password requires TLS or a loopback client")
+		return
+	}
 	cfg.Format = cmd.TrafficFormat(c.PostForm("format"))
 	cfg.ReadOnly = strings.EqualFold(c.PostForm("readonly"), "true")
 	cfg.IgnoreErrs = strings.EqualFold(c.PostForm("ignore-errs"), "true")
 	cfg.KeyFile = globalCfg.Security.EncryptionKeyPath
+	cfg.PreviousKeyFiles = globalCfg.Security.EncryptionPreviousKeyPaths
 	// By default, if `cmdstarttime` is not specified, use zero time
 	if cmdStartTimeStr := c.PostForm("cmdstarttime"); cmdStartTimeStr != "" {
 		cmdStartTime, err := time.Parse(time.RFC3339, cmdStartTimeStr)
@@ -217,6 +223,20 @@ func (h *Server) rejectTrafficPath(c *gin.Context, field, raw string, err error)
 		zap.Error(err),
 	)
 	c.String(http.StatusBadRequest, ErrTrafficPath.Error())
+}
+
+// replayPasswordTransportOK allows a replay password on TLS, or on loopback HTTP
+// for local administration. A remote plaintext request is rejected.
+func replayPasswordTransportOK(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // trafficPathForLog keeps object-store URLs out of the log. Those URLs can carry keys.

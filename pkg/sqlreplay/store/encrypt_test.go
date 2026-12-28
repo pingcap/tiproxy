@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -147,6 +148,53 @@ func TestLoadKey(t *testing.T) {
 			require.Equal(t, key, actual, "case %d", i)
 		}
 	}
+}
+
+func TestReadEncryptionKeyFileRejectsOpenPermissions(t *testing.T) {
+	dir := t.TempDir()
+	key := genAesKey()
+	path := filepath.Join(dir, "key")
+	require.NoError(t, os.WriteFile(path, key, 0o600))
+	got, err := ReadEncryptionKeyFile(path)
+	require.NoError(t, err)
+	require.Equal(t, key, got)
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	require.NoError(t, os.Chmod(path, 0o644))
+	_, err = ReadEncryptionKeyFile(path)
+	require.ErrorContains(t, err, "accessible only by its owner")
+}
+
+func TestFindEncryptionKeyAfterRotation(t *testing.T) {
+	dir := t.TempDir()
+	oldKey := genAesKey()
+	newKey := make([]byte, 32)
+	for i := range newKey {
+		newKey[i] = byte(255 - i)
+	}
+	oldPath := filepath.Join(dir, "old.key")
+	newPath := filepath.Join(dir, "new.key")
+	require.NoError(t, os.WriteFile(oldPath, oldKey, 0o600))
+	require.NoError(t, os.WriteFile(newPath, newKey, 0o600))
+
+	meta := NewMeta(0, 1, 0, EncryptAesGCM)
+	require.NoError(t, meta.Sign(oldKey))
+
+	got, err := FindEncryptionKey(*meta, newPath, []string{oldPath})
+	require.NoError(t, err)
+	require.Equal(t, oldKey, got)
+
+	missing := filepath.Join(dir, "retired.key")
+	got, err = FindEncryptionKey(*meta, newPath, []string{missing, oldPath})
+	require.NoError(t, err)
+	require.Equal(t, oldKey, got)
+	_, err = FindEncryptionKey(*meta, newPath, []string{missing})
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	_, err = FindEncryptionKey(*meta, newPath, nil)
+	require.ErrorContains(t, err, "authentication failed")
 }
 
 func TestEncryptRejectsTamper(t *testing.T) {

@@ -35,6 +35,7 @@ func GetRootCmd(tlsConfig *tls.Config) *cobra.Command {
 	caPath := rootCmd.PersistentFlags().String("ca", "", "CA to verify server certificates, set to 'skip' if want to enable SSL without verification")
 	certPath := rootCmd.PersistentFlags().String("cert", "", "cert for server-side client authentication")
 	keyPath := rootCmd.PersistentFlags().String("key", "", "key for server-side client authentication")
+	allowPlaintext := rootCmd.PersistentFlags().Bool("allow-plaintext", false, "allow sending the replay password over HTTP; traffic replay otherwise requires TLS")
 	rootCmd.PersistentFlags().Bool("indent", true, "whether indent the returned json")
 	rootCmd.PersistentPreRunE = func(_ *cobra.Command, _ []string) error {
 		logger, _, _, err := lg.BuildLogger(&config.Log{
@@ -80,6 +81,7 @@ func GetRootCmd(tlsConfig *tls.Config) *cobra.Command {
 		ctx.Host = *host
 		ctx.Port = *port
 		ctx.SSL = tlsConfig != nil
+		ctx.AllowPlaintext = *allowPlaintext
 		return nil
 	}
 

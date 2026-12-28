@@ -4,6 +4,7 @@
 package api
 
 import (
+	"crypto/tls"
 	"errors"
 	"io"
 	"net/http"
@@ -238,6 +239,16 @@ func TestTrafficDynamicInputStaysInAllowedDir(t *testing.T) {
 		require.Equal(t, input, mgr.replayCfg.Input)
 		require.True(t, mgr.replayCfg.DynamicInput)
 	})
+}
+
+func TestReplayPasswordTransportOK(t *testing.T) {
+	require.True(t, replayPasswordTransportOK(&http.Request{RemoteAddr: "127.0.0.1:3080"}))
+	require.True(t, replayPasswordTransportOK(&http.Request{RemoteAddr: "[::1]:3080"}))
+	require.False(t, replayPasswordTransportOK(&http.Request{RemoteAddr: "192.0.2.1:3080"}))
+	require.True(t, replayPasswordTransportOK(&http.Request{
+		RemoteAddr: "192.0.2.1:3080",
+		TLS:        &tls.ConnectionState{},
+	}))
 }
 
 func cancelJob(t *testing.T, doHTTP doHTTPFunc) {

@@ -17,11 +17,12 @@ import (
 )
 
 type Context struct {
-	Logger *zap.Logger
-	Client *http.Client
-	Host   string
-	Port   int
-	SSL    bool
+	Logger         *zap.Logger
+	Client         *http.Client
+	Host           string
+	Port           int
+	SSL            bool
+	AllowPlaintext bool
 }
 
 func doRequest(ctx context.Context, bctx *Context, method string, url string, rd io.Reader) (string, error) {
@@ -46,19 +47,7 @@ func doRequest(ctx context.Context, bctx *Context, method string, url string, rd
 	req.URL.Host = net.JoinHostPort(bctx.Host, fmt.Sprintf("%d", bctx.Port))
 	res, err := bctx.Client.Do(req)
 	if err != nil {
-		if errors.Is(err, io.EOF) {
-			if req.URL.Scheme == "https" {
-				req.URL.Scheme = "http"
-			} else if req.URL.Scheme == "http" {
-				req.URL.Scheme = "https"
-			}
-			// probably server did not enable TLS, try again with plain http
-			// or the reverse, server enabled TLS, but we should try https
-			res, err = bctx.Client.Do(req)
-		}
-		if err != nil {
-			return "", err
-		}
+		return "", err
 	}
 	resb, _ := io.ReadAll(res.Body)
 	res.Body.Close()

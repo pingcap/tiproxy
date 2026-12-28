@@ -91,6 +91,8 @@ The traffic files contain sensitive data, so TiProxy may encrypt them with AES-2
 
 When `security.encryption-key-path` is configured, replay also requires authenticated metadata for plaintext captures. Existing unsigned plaintext captures must be recaptured or replayed in a separate environment without an encryption key configured. A keyed replay server does not fall back to unsigned metadata.
 
+The key file must be a regular file owned by the TiProxy user and readable only by that user, and its directory must not be writable by group or others. Replay tries `security.encryption-key-path` and then `security.encryption-previous-key-paths` until the meta HMAC verifies. To rotate the key, write the new key to `encryption-key-path`, move the old path into `encryption-previous-key-paths`, and reload the configuration. New captures use the new key; existing captures stay readable until the previous path is removed. If a key is compromised, rotate it, recapture or retire files signed with the leaked key, then drop that previous path. Replace TLS certificate and private-key files to revoke a leaked certificate. Replace cloud metering credentials in the secret source or default credential chain, then reload TiProxy.
+
 To fully simulate the real workload, users may capture the traffic of days, so TiProxy also needs to compress data or store data on object storage systems.
 
 ### Traffic Replay
@@ -221,7 +223,7 @@ We also support TiProxy Control to be compatible with lower versions. The TiProx
 
 ```shell
 tiproxyctl --curls 127.0.0.1:3080 traffic capture --output="/tmp/traffic" --duration=1h encryption=true
-tiproxyctl --curls 127.0.0.1:3080 traffic replay --speed=1.0 --username="u1" --password="123456" --input="/tmp/traffic" --encryption=true
+tiproxyctl --ca=ca.pem --curls 127.0.0.1:3080 traffic replay --speed=1.0 --username="u1" --password-file="/tmp/replay.password" --input="/tmp/traffic" --encryption=true
 tiproxyctl --curls 127.0.0.1:3080 traffic cancel
 tiproxyctl --curls 127.0.0.1:3080 traffic show
 ```

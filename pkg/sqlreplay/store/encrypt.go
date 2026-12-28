@@ -13,10 +13,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/pingcap/tiproxy/lib/util/errors"
+	"github.com/pingcap/tiproxy/lib/util/security"
 )
 
 const (
@@ -313,9 +313,9 @@ func ReadEncryptionKeyFile(filename string) ([]byte, error) {
 	if len(filename) == 0 {
 		return nil, errors.New("security.encryption-key-path is not set")
 	}
-	key, err := os.ReadFile(filename)
+	key, err := security.ReadOwnerOnlyFile(filename)
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return nil, err
 	}
 	if len(key) < 32 {
 		return nil, errors.Errorf("invalid aes-256 key length: %d, expecting 32", len(key))
@@ -324,4 +324,30 @@ func ReadEncryptionKeyFile(filename string) ([]byte, error) {
 	out := make([]byte, 32)
 	copy(out, key[:32])
 	return out, nil
+}
+
+// FindEncryptionKey returns the current or previous key that authenticates meta.
+func FindEncryptionKey(meta Meta, keyFile string, previousKeyFiles []string) ([]byte, error) {
+	if keyFile == "" {
+		return nil, errors.New("security.encryption-key-path is not set")
+	}
+	var lastErr error
+	for _, path := range append([]string{keyFile}, previousKeyFiles...) {
+		if path == "" {
+			continue
+		}
+		key, err := ReadEncryptionKeyFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if err := meta.VerifyMAC(key); err != nil {
+			lastErr = err
+			continue
+		}
+		return key, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("traffic meta authentication failed")
 }
