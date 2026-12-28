@@ -79,6 +79,9 @@ func (s *Security) Check() error {
 			return errors.Wrapf(err, "invalid %s", field.name)
 		}
 	}
+	if len(s.EncryptionPreviousKeyPaths) > 0 && s.EncryptionKeyPath == "" {
+		return errors.Wrapf(ErrInvalidConfigValue, "security.encryption-previous-key-paths requires security.encryption-key-path")
+	}
 	return nil
 }
 

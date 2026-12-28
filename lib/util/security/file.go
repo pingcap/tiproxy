@@ -32,7 +32,13 @@ func ReadOwnerOnlyFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	if runtime.GOOS != "windows" {
-		if err := checkOwnerOnlyDir(filepath.Dir(path)); err != nil {
+		// Follow a symlink so the directory that holds the secret is checked,
+		// not the directory that holds the link.
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		if err := checkOwnerOnlyDir(filepath.Dir(resolved)); err != nil {
 			return nil, err
 		}
 	}
@@ -43,13 +49,27 @@ func ReadOwnerOnlyFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-// ReadOwnerOnlyString reads an owner-only file and strips a trailing newline.
+// ReadOwnerOnlyString reads an owner-only file and strips one trailing newline.
+// Other leading or trailing whitespace is kept so a password file can contain spaces.
 func ReadOwnerOnlyString(path string) (string, error) {
 	data, err := ReadOwnerOnlyFile(path)
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimRight(string(data), "\r\n"), nil
+	return trimOneTrailingNewline(string(data)), nil
+}
+
+func trimOneTrailingNewline(s string) string {
+	if strings.HasSuffix(s, "\r\n") {
+		return strings.TrimSuffix(s, "\r\n")
+	}
+	if strings.HasSuffix(s, "\n") {
+		return strings.TrimSuffix(s, "\n")
+	}
+	if strings.HasSuffix(s, "\r") {
+		return strings.TrimSuffix(s, "\r")
+	}
+	return s
 }
 
 func checkOwnerOnly(path string, info os.FileInfo) error {

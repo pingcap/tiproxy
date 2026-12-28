@@ -77,6 +77,11 @@ func GetRootCmd(tlsConfig *tls.Config) *cobra.Command {
 				TLSHandshakeTimeout:   10 * time.Second,
 				ExpectContinueTimeout: 1 * time.Second,
 			},
+			// Do not follow redirects. A 307/308 would resend the replay password,
+			// including to a plaintext HTTP target.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 		ctx.Host = *host
 		ctx.Port = *port

@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/pingcap/tiproxy/lib/util/errors"
@@ -327,17 +328,23 @@ func ReadEncryptionKeyFile(filename string) ([]byte, error) {
 }
 
 // FindEncryptionKey returns the current or previous key that authenticates meta.
+// A missing previous key file is skipped so a retired path does not block later keys.
 func FindEncryptionKey(meta Meta, keyFile string, previousKeyFiles []string) ([]byte, error) {
 	if keyFile == "" {
 		return nil, errors.New("security.encryption-key-path is not set")
 	}
 	var lastErr error
-	for _, path := range append([]string{keyFile}, previousKeyFiles...) {
+	var missingErr error
+	for i, path := range append([]string{keyFile}, previousKeyFiles...) {
 		if path == "" {
 			continue
 		}
 		key, err := ReadEncryptionKeyFile(path)
 		if err != nil {
+			if i > 0 && errors.Is(err, os.ErrNotExist) {
+				missingErr = err
+				continue
+			}
 			return nil, err
 		}
 		if err := meta.VerifyMAC(key); err != nil {
@@ -345,6 +352,9 @@ func FindEncryptionKey(meta Meta, keyFile string, previousKeyFiles []string) ([]
 			continue
 		}
 		return key, nil
+	}
+	if missingErr != nil {
+		return nil, missingErr
 	}
 	if lastErr != nil {
 		return nil, lastErr

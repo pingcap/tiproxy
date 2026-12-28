@@ -734,8 +734,9 @@ func (r *replay) readTrafficMeta(storage storeapi.Storage) (store.Meta, store.Re
 	default:
 		return meta, cfg, errors.Errorf("unsupported encrypt method in traffic meta: %s", meta.EncryptMethod)
 	}
-	if r.cfg.KeyFile != "" {
-		key, err := store.FindEncryptionKey(meta, r.cfg.KeyFile, r.cfg.PreviousKeyFiles)
+	keyFile, previousKeyFiles := r.encryptionKeyPaths()
+	if keyFile != "" {
+		key, err := store.FindEncryptionKey(meta, keyFile, previousKeyFiles)
 		if err != nil {
 			return meta, cfg, errors.Wrapf(err, "failed to load encryption key")
 		}
@@ -753,6 +754,18 @@ func (r *replay) readTrafficMeta(storage storeapi.Storage) (store.Meta, store.Re
 	meta.EncryptMethod = store.CanonicalEncryptMethod(meta.EncryptMethod)
 	cfg.EncryptionMethod = meta.EncryptMethod
 	return meta, cfg, nil
+}
+
+// encryptionKeyPaths returns the keys used to authenticate one capture.
+// Dynamic replay reloads the current configuration so a retired previous key
+// is not accepted for directories discovered after the reload.
+func (r *replay) encryptionKeyPaths() (string, []string) {
+	if r.cfg.DynamicInput && r.cfg.ConfigGetter != nil {
+		if current := r.cfg.ConfigGetter.GetConfig(); current != nil {
+			return current.Security.EncryptionKeyPath, current.Security.EncryptionPreviousKeyPaths
+		}
+	}
+	return r.cfg.KeyFile, r.cfg.PreviousKeyFiles
 }
 
 func (r *replay) reportLoop(ctx context.Context) {
