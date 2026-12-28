@@ -93,8 +93,10 @@ graceful-close-conn-timeout = 15
 # provider type: "s3", "oss", "cos", "tos", "azure", or "localfs"
 # Prefer the cloud default credential chain or a workload identity over static
 # keys in this file. Static keys stay in the process config; the admin API and
-# logs omit them. Rotate a leaked key in the cloud console, then reload or
-# restart TiProxy with the replacement credential.
+# logs omit them. Rotate a leaked static key in the cloud console, then restart
+# TiProxy with the replacement credential. A reload does not rebuild the
+# metering writer. SDK-managed credentials from a default chain or workload
+# identity can refresh without that restart.
 # type = "azure"
 # bucket = "my-container"
 # prefix = "tiproxy/metering"
@@ -141,6 +143,19 @@ graceful-close-conn-timeout = 15
 # "marker".
 redact-info-log = true
 
+# require-backend-tls = false
+# The traffic encryption key file must be a regular file owned by the TiProxy
+# user with mode 0600, in a directory that group and others cannot write.
+# Capture signs new files with encryption-key-path.
+# After rotation, keep the old key in encryption-previous-key-paths until every
+# capture signed with that key has expired. If a key is compromised, rotate it,
+# keep the old key only long enough to recapture or retire those files, then
+# remove the previous path. Replacing TLS certificate and private-key files
+# rotates the certificate TiProxy presents. Peers reject a leaked certificate
+# only after revocation is enforced by those peers or the trust store is changed.
+# encryption-key-path = "/var/lib/tiproxy/traffic.key"
+# encryption-previous-key-paths = ["/var/lib/tiproxy/traffic.key.1"]
+
 # tls object is either of type server, client, or peer
 # [xxxx]
 #   ca = "ca.pem"
@@ -179,18 +194,6 @@ redact-info-log = true
 	# proxy HTTP port will use this
 	# auto-certs = true
 	# cert-allowed-cn = ["tiproxy", "tidb", "test-client", "prometheus"]
-
-# require-backend-tls = false
-# The traffic encryption key file must be a regular file owned by the TiProxy
-# user with mode 0600, in a directory that group and others cannot write.
-# Capture signs new files with encryption-key-path.
-# After rotation, keep the old key in encryption-previous-key-paths until every
-# capture signed with that key has expired. If a key is compromised, rotate it,
-# keep the old key only long enough to recapture or retire those files, then
-# remove the previous path. TLS private keys are reloaded from their configured
-# paths; replace the files to revoke a leaked certificate.
-# encryption-key-path = "/var/lib/tiproxy/traffic.key"
-# encryption-previous-key-paths = ["/var/lib/tiproxy/traffic.key.1"]
 
 [advance]
 
