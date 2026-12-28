@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -122,20 +123,6 @@ func (ci *CertInfo) verifyCA(rawCerts [][]byte) error {
 	}
 	_, err := certs[0].Verify(opts)
 	return err
-}
-
-// verifyClientPeer checks the server certificate after crypto/tls has verified
-// the chain and the server name. verifiedChains is nil when that verification
-// did not run.
-func (ci *CertInfo) verifyClientPeer(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-	if len(rawCerts) == 0 {
-		return errors.New("tls: peer certificate is missing")
-	}
-	cfg := ci.cfg.Load()
-	if cfg == nil {
-		return nil
-	}
-	return verifyCommonName(cfg.CertAllowedCN, verifiedChains)
 }
 
 func verifyCommonName(allowedCN []string, verifiedChains [][]*x509.Certificate) error {
@@ -304,15 +291,20 @@ func (ci *CertInfo) buildClientConfig(lg *zap.Logger) (*tls.Config, error) {
 	if cert != nil {
 		ci.cert.Store(cert)
 	}
-	// Each reload returns a new Config. crypto/tls reads RootCAs and
-	// MinVersion from the Config used for that handshake, including when
-	// ServerName is an IP address.
+	// SetConfig runs before reload. Keep the CN policy with these roots even
+	// if loading the next configuration fails.
+	allowedCN := slices.Clone(cfg.CertAllowedCN)
 	return &tls.Config{
-		MinVersion:            minVer,
-		GetCertificate:        ci.getCert,
-		GetClientCertificate:  ci.getClientCert,
-		RootCAs:               certPool,
-		VerifyPeerCertificate: ci.verifyClientPeer,
+		MinVersion:           minVer,
+		GetCertificate:       ci.getCert,
+		GetClientCertificate: ci.getClientCert,
+		RootCAs:              certPool,
+		VerifyPeerCertificate: func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return errors.New("tls: peer certificate is missing")
+			}
+			return verifyCommonName(allowedCN, verifiedChains)
+		},
 	}, nil
 }
 

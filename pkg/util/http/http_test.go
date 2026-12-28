@@ -83,12 +83,17 @@ func TestHTTPGet(t *testing.T) {
 	wg.Run(func() {
 		_ = statusServer.Serve(statusListener)
 	})
-	httpCli := NewHTTPClient(func() *tls.Config { return nil })
+	var lookups int
+	httpCli := NewHTTPClient(func() *tls.Config {
+		lookups++
+		return nil
+	})
 	b := backoff.WithContext(backoff.WithMaxRetries(backoff.NewConstantBackOff(time.Millisecond), uint64(2)), context.Background())
 
 	resp, err := httpCli.Get(statusAddr, "", b, time.Second)
 	require.NoError(t, err)
 	require.Equal(t, "hello", string(resp))
+	require.Equal(t, 1, lookups)
 
 	httpHandler.setHTTPResp(false)
 	_, err = httpCli.Get(statusAddr, "", b, time.Second)

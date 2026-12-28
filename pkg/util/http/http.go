@@ -27,13 +27,10 @@ func NewHTTPClient(getTLSConfig func() *tls.Config) *Client {
 }
 
 func NewHTTPClientWithDialContext(getTLSConfig func() *tls.Config, dialContext func(ctx context.Context, network, addr string) (net.Conn, error)) *Client {
-	// Since TLS config will hot reload, `TLSClientConfig` need update by `getTLSConfig()`
-	// to obtain the latest TLS config.
 	return &Client{
 		cli: &http.Client{
 			Transport: &http.Transport{
-				TLSClientConfig: getTLSConfig(),
-				DialContext:     dialContext,
+				DialContext: dialContext,
 				// When all the TiProxy/backend instances restart at once, the DNS entries may not be updated immediately.
 				// TiProxy may keep using the wrong connection to any owner or backend, so we disable keep-alive to avoid this issue.
 				DisableKeepAlives: true,
@@ -47,19 +44,16 @@ func (client *Client) Get(addr, path string, b backoff.BackOff, timeout time.Dur
 	// http cli is shared in the server, copy cli is to avoid concurrently setting http request timeout
 	cli := *client.cli
 	cli.Timeout = timeout
-	// Reload publishes a new tls.Config. Use it for this request so a rotated
-	// CA and server-name check use the current trust roots.
+	// Use one snapshot for the scheme and transport. net/http can populate
+	// TLSClientConfig even when TLS is disabled (see #602).
+	tlsConfig := client.getTLSConfig()
 	if base, ok := cli.Transport.(*http.Transport); ok {
 		tr := base.Clone()
-		tr.TLSClientConfig = client.getTLSConfig()
+		tr.TLSClientConfig = tlsConfig
 		cli.Transport = tr
 	}
 	schema := "http"
-	// If the `http.Client.Transport.TLSClientConfig` is nil, it will be set to not nil when first time
-	// calling `http.Client.Get()`. So the url schema decided by `client.getTLSConfig()`, which indicate
-	// TiProxy server contain TLS config or not.
-	// See https://github.com/pingcap/tiproxy/issues/602
-	if tlsConfig := client.getTLSConfig(); tlsConfig != nil {
+	if tlsConfig != nil {
 		schema = "https"
 	}
 	url := fmt.Sprintf("%s://%s%s", schema, addr, path)

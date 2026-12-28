@@ -4,6 +4,7 @@
 package backend
 
 import (
+	"crypto/tls"
 	"encoding/binary"
 	"net"
 	"strings"
@@ -321,6 +322,27 @@ func TestEnableTLS(t *testing.T) {
 				cfg.backendConfig.capability |= pnet.ClientSSL
 			},
 			enabled: true,
+		},
+		{
+			// TLS becomes available while the client is logging in.
+			cfg: func(cfg *testConfig) {
+				next := cfg.proxyConfig.backendTLSConfig
+				cfg.proxyConfig.backendTLSConfig = nil
+				var current *tls.Config
+				cfg.proxyConfig.bcConfig.GetBackendTLSConfig = func() *tls.Config { return current }
+				cfg.proxyConfig.handler.handleHandshakeResp = func(ConnContext, *pnet.HandshakeResp) error {
+					current = next
+					return nil
+				}
+			},
+			enabled: true,
+		},
+		{
+			// A nil result from the getter overrides a stale TLS config.
+			cfg: func(cfg *testConfig) {
+				cfg.proxyConfig.bcConfig.GetBackendTLSConfig = func() *tls.Config { return nil }
+			},
+			enabled: false,
 		},
 		{
 			// client enables TLS but backendTLSConfig is nil

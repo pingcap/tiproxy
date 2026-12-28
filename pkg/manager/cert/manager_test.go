@@ -399,6 +399,20 @@ func TestBidirectional(t *testing.T) {
 	require.NoError(t, serverErr)
 }
 
+func TestDisableClusterTLSOnReload(t *testing.T) {
+	lg, logs := logger.CreateLoggerForTest(t)
+	cm := NewCertManager()
+	cfg := &config.Config{}
+	cfg.Security.ClusterTLS.SkipCA = true
+	require.NoError(t, cm.Init(cfg, lg, nil))
+	defer cm.Close()
+	cm.setConfig(&config.Config{})
+	require.NoError(t, cm.reload())
+	require.Nil(t, cm.ClusterTLS())
+	require.NoError(t, cm.reload())
+	require.Equal(t, 1, strings.Count(logs.String(), "cluster TLS disabled"))
+}
+
 func TestWatchConfig(t *testing.T) {
 	tmpdir := t.TempDir()
 	lg, _ := logger.CreateLoggerForTest(t)

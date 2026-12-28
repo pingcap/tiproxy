@@ -52,20 +52,22 @@ const SupportedServerCapabilities = pnet.ClientLongPassword | pnet.ClientFoundRo
 
 // Authenticator handshakes with the client and the backend.
 type Authenticator struct {
-	dbname            string // default database name
-	user              string
-	attrs             map[string]string
-	capability        pnet.Capability
-	zstdLevel         int
-	collation         uint8
-	proxyProtocol     bool
-	requireBackendTLS bool
+	dbname              string // default database name
+	user                string
+	attrs               map[string]string
+	capability          pnet.Capability
+	zstdLevel           int
+	collation           uint8
+	proxyProtocol       bool
+	requireBackendTLS   bool
+	getBackendTLSConfig func() *tls.Config
 }
 
 func NewAuthenticator(config *BCConfig) *Authenticator {
 	auth := &Authenticator{
-		proxyProtocol:     config.ProxyProtocol,
-		requireBackendTLS: config.RequireBackendTLS,
+		proxyProtocol:       config.ProxyProtocol,
+		requireBackendTLS:   config.RequireBackendTLS,
+		getBackendTLSConfig: config.GetBackendTLSConfig,
 	}
 	return auth
 }
@@ -428,6 +430,11 @@ func (auth *Authenticator) writeAuthHandshake(
 		resp.Capability |= pnet.ClientConnectAttrs
 	}
 
+	// The CA may rotate during login or routing. Resolve it for each attempt,
+	// including authentication retries and session migration.
+	if auth.getBackendTLSConfig != nil {
+		backendTLSConfig = auth.getBackendTLSConfig()
+	}
 	var pkt []byte
 	var enableTLS bool
 	if auth.requireBackendTLS {

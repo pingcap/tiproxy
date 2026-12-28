@@ -629,13 +629,21 @@ func TestClientVerifiesServerNameAndCN(t *testing.T) {
 	clientErr, _ = connectWithTLS(mismatched, serverTLS)
 	require.Error(t, clientErr)
 
+	// A failed reload must keep the previous CA and CN policy together.
+	clientCert.SetConfig(config.TLSConfig{CA: filepath.Join(tmpdir, "missing"), CertAllowedCN: []string{"pd"}})
+	_, err = clientCert.Reload(lg)
+	require.Error(t, err)
+	clientErr, serverErr = connectWithTLS(clientTLS, serverTLS)
+	require.NoError(t, clientErr)
+	require.NoError(t, serverErr)
+
 	clientCert.SetConfig(config.TLSConfig{CA: caPath, CertAllowedCN: []string{"pd"}})
 	clientTLS, err = clientCert.Reload(lg)
 	require.NoError(t, err)
 	clientErr, _ = connectWithTLS(clientTLS, serverTLS)
 	require.Error(t, clientErr)
 
-	require.Error(t, clientCert.verifyClientPeer(nil, nil))
+	require.Error(t, clientTLS.VerifyPeerCertificate(nil, nil))
 }
 
 func TestClientReloadPublishesNewConfig(t *testing.T) {

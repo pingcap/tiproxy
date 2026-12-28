@@ -232,7 +232,6 @@ func (mgr *BackendConnManager) Connect(ctx context.Context, clientIO pnet.Packet
 	defer mgr.processLock.Unlock()
 
 	mgr.backendTLS = backendTLSConfig
-	backendTLSConfig = mgr.currentBackendTLS()
 	mgr.clientIO.Store(&clientIO)
 
 	if mgr.closeStatus.Load() >= statusNotifyClose {
@@ -794,7 +793,7 @@ func (mgr *BackendConnManager) tryRedirect(ctx context.Context) {
 	}
 	newBackendIO := pnet.PacketIO(pnet.NewPacketIO(cn, mgr.logger(), mgr.config.ConnBufferSize, pnet.WithRemoteAddr((*backendInst).Addr(), cn.RemoteAddr()), pnet.WithWrapError(ErrBackendConn)))
 
-	if rs.err = mgr.authenticator.handshakeSecondTime(mgr.logger(), clientIO, newBackendIO, mgr.currentBackendTLS(), sessionToken); rs.err == nil {
+	if rs.err = mgr.authenticator.handshakeSecondTime(mgr.logger(), clientIO, newBackendIO, mgr.backendTLS, sessionToken); rs.err == nil {
 		rs.err = mgr.initSessionStates(newBackendIO, sessionStates)
 	} else {
 		mgr.handshakeHandler.OnHandshake(mgr, newBackendIO.RemoteAddr().String(), rs.err, Error2Source(rs.err))
@@ -955,13 +954,6 @@ func (mgr *BackendConnManager) ClientAddr() string {
 		return ""
 	}
 	return clientIO.RemoteAddr().String()
-}
-
-func (mgr *BackendConnManager) currentBackendTLS() *tls.Config {
-	if mgr.config != nil && mgr.config.GetBackendTLSConfig != nil {
-		return mgr.config.GetBackendTLSConfig()
-	}
-	return mgr.backendTLS
 }
 
 func (mgr *BackendConnManager) ServerAddr() string {
