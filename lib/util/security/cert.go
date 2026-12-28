@@ -288,9 +288,8 @@ func (ci *CertInfo) buildClientConfig(lg *zap.Logger) (*tls.Config, error) {
 	// Publish only after the files load. A failed reload must leave the
 	// previous certificate and CA in place.
 	ci.ca.Store(certPool)
-	if cert != nil {
-		ci.cert.Store(cert)
-	}
+	// Store nil too, so removing cert/key stops GetClientCertificate from sending the old certificate.
+	ci.cert.Store(cert)
 	// SetConfig runs before reload. Keep the CN policy with these roots even
 	// if loading the next configuration fails.
 	allowedCN := slices.Clone(cfg.CertAllowedCN)

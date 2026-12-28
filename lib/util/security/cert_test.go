@@ -646,6 +646,36 @@ func TestClientVerifiesServerNameAndCN(t *testing.T) {
 	require.Error(t, clientTLS.VerifyPeerCertificate(nil, nil))
 }
 
+func TestClientReloadRemovesCertificate(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	dir := t.TempDir()
+	cfg := config.TLSConfig{
+		CA:   filepath.Join(dir, "ca"),
+		Cert: filepath.Join(dir, "cert"),
+		Key:  filepath.Join(dir, "key"),
+	}
+	require.NoError(t, CreateTLSCertificates(lg, cfg.Cert, cfg.Key, cfg.CA, 2048, DefaultCertExpiration, ""))
+	client := NewCert(false)
+	client.SetConfig(cfg)
+	oldTLS, err := client.Reload(lg)
+	require.NoError(t, err)
+
+	client.SetConfig(config.TLSConfig{CA: filepath.Join(dir, "missing")})
+	_, err = client.Reload(lg)
+	require.Error(t, err)
+	cert, err := oldTLS.GetClientCertificate(nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, cert.Certificate)
+
+	client.SetConfig(config.TLSConfig{CA: cfg.CA})
+	newTLS, err := client.Reload(lg)
+	require.NoError(t, err)
+	cert, err = newTLS.GetClientCertificate(nil)
+	require.NoError(t, err)
+	require.NotNil(t, cert)
+	require.Empty(t, cert.Certificate)
+}
+
 func TestClientReloadPublishesNewConfig(t *testing.T) {
 	tmpdir := t.TempDir()
 	lg, _ := logger.CreateLoggerForTest(t)
