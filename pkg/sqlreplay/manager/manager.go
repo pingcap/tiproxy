@@ -156,13 +156,14 @@ func (jm *jobManager) StartReplay(cfg replay.ReplayConfig) error {
 	current := jm.cfgGetter.GetConfig()
 	// TODO: support update configs online
 	err := jm.replay.Start(cfg, jm.certManager.SQLTLS(), jm.hsHandler, &backend.BCConfig{
-		ProxyProtocol:      current.Proxy.ProxyProtocol != "",
-		RequireBackendTLS:  current.Security.RequireBackendTLS,
-		HealthyKeepAlive:   current.Proxy.BackendHealthyKeepalive,
-		UnhealthyKeepAlive: current.Proxy.BackendUnhealthyKeepalive,
-		ConnBufferSize:     current.Proxy.ConnBufferSize,
-		DialTimeout:        dialTimeout,
-		ConnectTimeout:     connectTimeout,
+		ProxyProtocol:       current.Proxy.ProxyProtocol != "",
+		RequireBackendTLS:   current.Security.RequireBackendTLS,
+		GetBackendTLSConfig: jm.certManager.SQLTLS,
+		HealthyKeepAlive:    current.Proxy.BackendHealthyKeepalive,
+		UnhealthyKeepAlive:  current.Proxy.BackendUnhealthyKeepalive,
+		ConnBufferSize:      current.Proxy.ConnBufferSize,
+		DialTimeout:         dialTimeout,
+		ConnectTimeout:      connectTimeout,
 	})
 	if err != nil {
 		jm.lg.Warn("start replay failed", zap.String("job", newJob.String()), zap.Error(err))

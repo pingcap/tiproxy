@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -41,10 +42,13 @@ func NewCert(server bool) *CertInfo {
 func (ci *CertInfo) Reload(lg *zap.Logger) (tlsConfig *tls.Config, err error) {
 	// Some methods to rotate server config:
 	// - For certs: customize GetCertificate / GetConfigForClient.
-	// - For CA: customize ClientAuth + VerifyPeerCertificate / GetConfigForClient
+	// - For CA: customize ClientAuth + VerifyConnection / GetConfigForClient
 	// Some methods to rotate client config:
 	// - For certs: customize GetClientCertificate
-	// - For CA: customize InsecureSkipVerify + VerifyPeerCertificate
+	// - For CA: return a new tls.Config. crypto/tls forbids modifying a Config
+	//   after it is used for a handshake. Callers that keep a long-lived client
+	//   must fetch the latest config, or clone it, before the next handshake.
+	//   Name checks use Config.ServerName, which may be an IP.
 	prevExpireTime := ci.getExpireTime()
 	if ci.server {
 		lg = lg.With(zap.String("tls", "server"), zap.Any("cfg", ci.cfg.Load()))
@@ -84,6 +88,9 @@ func (ci *CertInfo) getClientCert(*tls.CertificateRequestInfo) (*tls.Certificate
 
 func (ci *CertInfo) verifyCA(rawCerts [][]byte) error {
 	if len(rawCerts) == 0 {
+		// A server asks for a client certificate only when CA is configured.
+		// RequestClientCert allows the client to send none; RequireAnyClientCert
+		// already rejects that before this callback.
 		return nil
 	}
 
@@ -111,13 +118,22 @@ func (ci *CertInfo) verifyCA(rawCerts [][]byte) error {
 		// it is not necessary but explicit
 		opts.KeyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
 	}
-	// TODO: not implemented, maybe later
-	// opts.DNSName = ci.serverName
 	for _, cert := range certs[1:] {
 		opts.Intermediates.AddCert(cert)
 	}
 	_, err := certs[0].Verify(opts)
 	return err
+}
+
+func rawCertsFromPeer(certs []*x509.Certificate) [][]byte {
+	if len(certs) == 0 {
+		return nil
+	}
+	rawCerts := make([][]byte, len(certs))
+	for i, cert := range certs {
+		rawCerts[i] = cert.Raw
+	}
+	return rawCerts
 }
 
 func verifyCommonName(allowedCN []string, verifiedChains [][]*x509.Certificate) error {
@@ -159,12 +175,6 @@ func (ci *CertInfo) buildServerConfig(lg *zap.Logger) (*tls.Config, error) {
 		MinVersion:           minVer,
 		GetCertificate:       ci.getCert,
 		GetClientCertificate: ci.getClientCert,
-		VerifyPeerCertificate: func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-			if err := ci.verifyCA(rawCerts); err != nil {
-				return err
-			}
-			return verifyCommonName(cfg.CertAllowedCN, verifiedChains)
-		},
 	}
 
 	var certPEM, keyPEM []byte
@@ -233,6 +243,15 @@ func (ci *CertInfo) buildServerConfig(lg *zap.Logger) (*tls.Config, error) {
 	} else {
 		tcfg.ClientAuth = tls.RequireAnyClientCert
 	}
+	// VerifyConnection runs even when ClientAuth is NoClientCert. Attach it only
+	// after a CA is configured, so a leftover cert-allowed-cn cannot reject
+	// handshakes that do not authenticate clients.
+	tcfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if err := ci.verifyCA(rawCertsFromPeer(cs.PeerCertificates)); err != nil {
+			return err
+		}
+		return verifyCommonName(cfg.CertAllowedCN, cs.VerifiedChains)
+	}
 
 	return tcfg, nil
 }
@@ -249,24 +268,16 @@ func (ci *CertInfo) buildClientConfig(lg *zap.Logger) (*tls.Config, error) {
 
 	if !cfg.HasCA() {
 		if cfg.SkipCA {
-			// still enable TLS without verify server certs
+			// Explicit opt-out. The peer certificate is not checked at all.
+			lg.Warn("skip-ca disables server certificate verification; any peer can impersonate the server. Use this only in tests")
 			return &tls.Config{
-				InsecureSkipVerify: true,
+				// skip-ca is an explicit opt-out. Callers that set it accept any peer certificate.
+				InsecureSkipVerify: true, //nolint:gosec // G402: skip-ca intentionally disables verification
 				MinVersion:         minVer,
 			}, nil
 		}
 		lg.Debug("no CA to verify server connections, disable TLS")
 		return nil, nil
-	}
-
-	tcfg := &tls.Config{
-		MinVersion:           minVer,
-		GetCertificate:       ci.getCert,
-		GetClientCertificate: ci.getClientCert,
-		InsecureSkipVerify:   true,
-		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			return ci.verifyCA(rawCerts)
-		},
 	}
 
 	caPEM, err := os.ReadFile(cfg.CA)
@@ -277,21 +288,38 @@ func (ci *CertInfo) buildClientConfig(lg *zap.Logger) (*tls.Config, error) {
 	if !certPool.AppendCertsFromPEM(caPEM) {
 		return nil, errors.New("failed to append ca certs")
 	}
-	ci.ca.Store(certPool)
-	tcfg.RootCAs = certPool
 
-	if !cfg.HasCert() {
+	var cert *tls.Certificate
+	if cfg.HasCert() {
+		loaded, err := tls.LoadX509KeyPair(cfg.Cert, cfg.Key)
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		cert = &loaded
+	} else {
 		lg.Debug("no certificates, server may reject the connection")
-		return tcfg, nil
 	}
 
-	cert, err := tls.LoadX509KeyPair(cfg.Cert, cfg.Key)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	ci.cert.Store(&cert)
-
-	return tcfg, nil
+	// Publish only after the files load. A failed reload must leave the
+	// previous certificate and CA in place.
+	ci.ca.Store(certPool)
+	// Store nil too, so removing cert/key stops GetClientCertificate from sending the old certificate.
+	ci.cert.Store(cert)
+	// SetConfig runs before reload. Keep the CN policy with these roots even
+	// if loading the next configuration fails.
+	allowedCN := slices.Clone(cfg.CertAllowedCN)
+	return &tls.Config{
+		MinVersion:           minVer,
+		GetCertificate:       ci.getCert,
+		GetClientCertificate: ci.getClientCert,
+		RootCAs:              certPool,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return errors.New("tls: peer certificate is missing")
+			}
+			return verifyCommonName(allowedCN, cs.VerifiedChains)
+		},
+	}, nil
 }
 
 func autoCertLifetime(raw string) (time.Duration, error) {

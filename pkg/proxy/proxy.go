@@ -322,6 +322,7 @@ func (s *SQLServer) onConn(ctx context.Context, conn net.Conn, addr string) {
 				ProxyProtocol:         s.mu.proxyProtocol,
 				ProxyProtocolNetworks: s.mu.proxyProtocolNetworks,
 				RequireBackendTLS:     s.mu.requireBackendTLS,
+				GetBackendTLSConfig:   s.certMgr.SQLTLS,
 				HealthyKeepAlive:      s.mu.healthyKeepAlive,
 				UnhealthyKeepAlive:    s.mu.unhealthyKeepAlive,
 				ConnBufferSize:        s.mu.connBufferSize,

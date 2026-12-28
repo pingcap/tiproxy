@@ -103,6 +103,9 @@ type BCConfig struct {
 	ConnBufferSize    int
 	ProxyProtocol     bool
 	RequireBackendTLS bool
+	// GetBackendTLSConfig returns the latest backend TLS config. Cert reload
+	// publishes a new *tls.Config, so handshakes must not reuse a snapshot.
+	GetBackendTLSConfig func() *tls.Config
 	// ProxyProtocolNetworks, when non-empty, is the only set of real TCP peers that may
 	// send a PROXY header. Nil or empty accepts a header from any peer.
 	ProxyProtocolNetworks []*net.IPNet

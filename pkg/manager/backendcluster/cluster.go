@@ -88,10 +88,10 @@ func NewCluster(
 	dialer := netutil.NewDNSDialer(nameServers)
 	httpCli := httputil.NewHTTPClientWithDialContext(clusterTLS, dialer.DialContext)
 
-	etcdCli, err := etcd.InitEtcdClientWithAddrsAndDialer(
+	etcdCli, err := etcd.InitEtcdClientWithTLSGetter(
 		logger.With(zap.String("cluster", clusterCfg.Name)).Named("etcd"),
 		clusterCfg.PDAddrs,
-		clusterTLS(),
+		clusterTLS,
 		dialer,
 	)
 	if err != nil {

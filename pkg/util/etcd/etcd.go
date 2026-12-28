@@ -33,7 +33,7 @@ func InitEtcdClient(logger *zap.Logger, cfg *config.Config, certMgr *cert.CertMa
 		// use tidb server addresses directly
 		return nil, nil
 	}
-	return InitEtcdClientWithAddrs(logger, pdAddr, certMgr.ClusterTLS())
+	return InitEtcdClientWithTLSGetter(logger, pdAddr, certMgr.ClusterTLS, nil)
 }
 
 // InitEtcdClientWithAddrs initializes an etcd client that connects to PD ETCD servers.
@@ -42,6 +42,18 @@ func InitEtcdClientWithAddrs(logger *zap.Logger, pdAddrs string, tlsConfig *tls.
 }
 
 func InitEtcdClientWithAddrsAndDialer(logger *zap.Logger, pdAddrs string, tlsConfig *tls.Config,
+	dnsDialer *netutil.DNSDialer) (*clientv3.Client, error) {
+	var getTLSConfig func() *tls.Config
+	if tlsConfig != nil {
+		cfg := tlsConfig
+		getTLSConfig = func() *tls.Config { return cfg }
+	}
+	return InitEtcdClientWithTLSGetter(logger, pdAddrs, getTLSConfig, dnsDialer)
+}
+
+// InitEtcdClientWithTLSGetter initializes an etcd client that reads the latest
+// cluster TLS config on every handshake, so CA reload does not mutate a live tls.Config.
+func InitEtcdClientWithTLSGetter(logger *zap.Logger, pdAddrs string, getTLSConfig func() *tls.Config,
 	dnsDialer *netutil.DNSDialer) (*clientv3.Client, error) {
 	pdEndpoints := config.SplitAddrList(pdAddrs)
 	logger.Info("connect ETCD servers", zap.Strings("addrs", pdEndpoints))
@@ -64,6 +76,15 @@ func InitEtcdClientWithAddrsAndDialer(logger *zap.Logger, pdAddrs string, tlsCon
 		dialOptions = append(dialOptions, grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
 			return dnsDialer.DialContext(ctx, "tcp", addr)
 		}))
+	}
+	var tlsConfig *tls.Config
+	if getTLSConfig != nil {
+		tlsConfig = getTLSConfig()
+	}
+	if tlsConfig != nil {
+		// etcd builds credentials from cfg.TLS, then DialOptions override them.
+		// The override fetches the latest config on reconnect after CA rotation.
+		dialOptions = append(dialOptions, grpc.WithTransportCredentials(newReloadingTLSCredentials(getTLSConfig)))
 	}
 	etcdClient, err := clientv3.New(clientv3.Config{
 		Endpoints:        pdEndpoints,

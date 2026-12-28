@@ -70,6 +70,12 @@ func writeKubeletSecretVersion(t *testing.T, volumeDir, version string, files ma
 
 func connectWithTLS(ctls, stls *tls.Config) (clientErr, serverErr error) {
 	client, server := net.Pipe()
+	if ctls != nil && ctls.ServerName == "" {
+		cloned := ctls.Clone()
+		// Generated test certificates include 127.0.0.1 and no DNS SAN.
+		cloned.ServerName = "127.0.0.1"
+		ctls = cloned
+	}
 	var wg waitgroup.WaitGroup
 	wg.Run(func() {
 		tlsConn := tls.Client(client, ctls)
@@ -332,7 +338,7 @@ func TestRotate(t *testing.T) {
 
 		time.Sleep(150 * time.Millisecond)
 		require.Eventually(t, func() bool {
-			clientErr, serverErr := connectWithTLS(ctls, stls)
+			clientErr, serverErr := connectWithTLS(certMgr.SQLTLS(), certMgr.ServerSQLTLS())
 			if tc.relErrCli != "" {
 				if !strings.Contains(clientErr.Error(), tc.relErrCli) || serverErr == nil {
 					t.Logf("clientErr: %+v, serverErr: %+v\n", clientErr, serverErr)
@@ -391,6 +397,20 @@ func TestBidirectional(t *testing.T) {
 	clientErr, serverErr := connectWithTLS(ctls, stls)
 	require.NoError(t, clientErr)
 	require.NoError(t, serverErr)
+}
+
+func TestDisableClusterTLSOnReload(t *testing.T) {
+	lg, logs := logger.CreateLoggerForTest(t)
+	cm := NewCertManager()
+	cfg := &config.Config{}
+	cfg.Security.ClusterTLS.SkipCA = true
+	require.NoError(t, cm.Init(cfg, lg, nil))
+	defer cm.Close()
+	cm.setConfig(&config.Config{})
+	require.NoError(t, cm.reload())
+	require.Nil(t, cm.ClusterTLS())
+	require.NoError(t, cm.reload())
+	require.Equal(t, 1, strings.Count(logs.String(), "cluster TLS disabled"))
 }
 
 func TestWatchConfig(t *testing.T) {
@@ -502,7 +522,7 @@ func TestReloadByFsnotify(t *testing.T) {
 
 	copyFile(t, caPath2, caPath) // caPath2 is correct
 	require.Eventually(t, func() bool {
-		clientErr, serverErr = connectWithTLS(ctls, stls)
+		clientErr, serverErr = connectWithTLS(certMgr.SQLTLS(), certMgr.ServerSQLTLS())
 		return clientErr == nil && serverErr == nil
 	}, 5*time.Second, 50*time.Millisecond)
 }
@@ -562,7 +582,7 @@ func TestReloadWithoutFsnotify(t *testing.T) {
 
 	copyFile(t, caPath2, caPath) // caPath2 is correct
 	require.Eventually(t, func() bool {
-		clientErr, serverErr = connectWithTLS(ctls, stls)
+		clientErr, serverErr = connectWithTLS(certMgr.SQLTLS(), certMgr.ServerSQLTLS())
 		return clientErr == nil && serverErr == nil
 	}, 5*time.Second, 50*time.Millisecond)
 }
@@ -668,7 +688,7 @@ func TestReloadByFsnotifyAfterChangeCertFile(t *testing.T) {
 	cfg.Security.SQLTLS.CA = caPath3
 	cfgCh <- &cfg
 	require.Eventually(t, func() bool {
-		clientErr, serverErr = connectWithTLS(ctls, stls)
+		clientErr, serverErr = connectWithTLS(certMgr.SQLTLS(), certMgr.ServerSQLTLS())
 		return clientErr != nil && serverErr != nil &&
 			strings.Contains(clientErr.Error(), "certificate signed by unknown authority") &&
 			strings.Contains(serverErr.Error(), "bad certificate")
@@ -676,7 +696,7 @@ func TestReloadByFsnotifyAfterChangeCertFile(t *testing.T) {
 
 	copyFile(t, caPath2, caPath3) // caPath3 becomes correct; success depends on the new watch entry taking effect.
 	require.Eventually(t, func() bool {
-		clientErr, serverErr = connectWithTLS(ctls, stls)
+		clientErr, serverErr = connectWithTLS(certMgr.SQLTLS(), certMgr.ServerSQLTLS())
 		return clientErr == nil && serverErr == nil
 	}, 5*time.Second, 50*time.Millisecond)
 }

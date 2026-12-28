@@ -76,6 +76,10 @@ func CreateTLSCertificates(logger *zap.Logger, certpath, keypath, capath string,
 }
 
 func createTempTLS(rsaKeySize int, expiration time.Duration, commonName string) ([]byte, []byte, []byte, error) {
+	return createTempTLSWithSAN(rsaKeySize, expiration, commonName, nil, []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback})
+}
+
+func createTempTLSWithSAN(rsaKeySize int, expiration time.Duration, commonName string, dnsNames []string, ips []net.IP) ([]byte, []byte, []byte, error) {
 	if rsaKeySize > config.MaxRSAKeySize {
 		return nil, nil, nil, errors.Errorf("rsa key size %d exceeds maximum %d", rsaKeySize, config.MaxRSAKeySize)
 	}
@@ -137,7 +141,8 @@ func createTempTLS(rsaKeySize int, expiration time.Duration, commonName string) 
 			PostalCode:    []string{"94016"},
 			CommonName:    commonName,
 		},
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+		DNSNames:     dnsNames,
+		IPAddresses:  ips,
 		NotBefore:    time.Now(),
 		NotAfter:     time.Now().Add(expiration),
 		SubjectKeyId: []byte{1, 2, 3, 4, 6},
@@ -194,11 +199,16 @@ func CreateTLSConfigForTest() (serverTLSConf *tls.Config, clientTLSConf *tls.Con
 	}
 
 	certpool := x509.NewCertPool()
-	certpool.AppendCertsFromPEM(caPEM)
+	if !certpool.AppendCertsFromPEM(caPEM) {
+		err = errors.New("failed to append test CA")
+		return
+	}
+	// createTempTLS puts 127.0.0.1 and ::1 in the certificate SAN.
+	// Tests that dial another address must override ServerName.
 	clientTLSConf = &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true,
-		RootCAs:            certpool,
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    certpool,
+		ServerName: "127.0.0.1",
 	}
 
 	return
@@ -212,9 +222,10 @@ func BuildClientTLSConfig(logger *zap.Logger, cfg config.TLSConfig) (*tls.Config
 	}
 	if !cfg.HasCA() {
 		if cfg.SkipCA {
-			// still enable TLS without verify server certs
+			logger.Warn("skip-ca disables server certificate verification; any peer can impersonate the server. Use this only in tests")
 			return &tls.Config{
-				InsecureSkipVerify: true,
+				// skip-ca is an explicit opt-out used by tests and tiproxyctl --insecure.
+				InsecureSkipVerify: true, //nolint:gosec // G402: skip-ca intentionally disables verification
 				MinVersion:         minVer,
 			}, nil
 		}
