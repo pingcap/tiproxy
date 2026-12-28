@@ -42,7 +42,7 @@ func NewCert(server bool) *CertInfo {
 func (ci *CertInfo) Reload(lg *zap.Logger) (tlsConfig *tls.Config, err error) {
 	// Some methods to rotate server config:
 	// - For certs: customize GetCertificate / GetConfigForClient.
-	// - For CA: customize ClientAuth + VerifyPeerCertificate / GetConfigForClient
+	// - For CA: customize ClientAuth + VerifyConnection / GetConfigForClient
 	// Some methods to rotate client config:
 	// - For certs: customize GetClientCertificate
 	// - For CA: return a new tls.Config. crypto/tls forbids modifying a Config
@@ -125,6 +125,17 @@ func (ci *CertInfo) verifyCA(rawCerts [][]byte) error {
 	return err
 }
 
+func rawCertsFromPeer(certs []*x509.Certificate) [][]byte {
+	if len(certs) == 0 {
+		return nil
+	}
+	rawCerts := make([][]byte, len(certs))
+	for i, cert := range certs {
+		rawCerts[i] = cert.Raw
+	}
+	return rawCerts
+}
+
 func verifyCommonName(allowedCN []string, verifiedChains [][]*x509.Certificate) error {
 	if len(allowedCN) == 0 {
 		return nil
@@ -164,11 +175,11 @@ func (ci *CertInfo) buildServerConfig(lg *zap.Logger) (*tls.Config, error) {
 		MinVersion:           minVer,
 		GetCertificate:       ci.getCert,
 		GetClientCertificate: ci.getClientCert,
-		VerifyPeerCertificate: func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-			if err := ci.verifyCA(rawCerts); err != nil {
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if err := ci.verifyCA(rawCertsFromPeer(cs.PeerCertificates)); err != nil {
 				return err
 			}
-			return verifyCommonName(cfg.CertAllowedCN, verifiedChains)
+			return verifyCommonName(cfg.CertAllowedCN, cs.VerifiedChains)
 		},
 	}
 
@@ -257,7 +268,8 @@ func (ci *CertInfo) buildClientConfig(lg *zap.Logger) (*tls.Config, error) {
 			// Explicit opt-out. The peer certificate is not checked at all.
 			lg.Warn("skip-ca disables server certificate verification; any peer can impersonate the server. Use this only in tests")
 			return &tls.Config{
-				InsecureSkipVerify: true,
+				// skip-ca is an explicit opt-out. Callers that set it accept any peer certificate.
+				InsecureSkipVerify: true, //nolint:gosec // G402: skip-ca intentionally disables verification
 				MinVersion:         minVer,
 			}, nil
 		}
@@ -298,11 +310,11 @@ func (ci *CertInfo) buildClientConfig(lg *zap.Logger) (*tls.Config, error) {
 		GetCertificate:       ci.getCert,
 		GetClientCertificate: ci.getClientCert,
 		RootCAs:              certPool,
-		VerifyPeerCertificate: func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-			if len(rawCerts) == 0 {
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
 				return errors.New("tls: peer certificate is missing")
 			}
-			return verifyCommonName(allowedCN, verifiedChains)
+			return verifyCommonName(allowedCN, cs.VerifiedChains)
 		},
 	}, nil
 }

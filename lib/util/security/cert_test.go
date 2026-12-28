@@ -5,6 +5,7 @@ package security
 
 import (
 	"crypto/tls"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -643,7 +644,9 @@ func TestClientVerifiesServerNameAndCN(t *testing.T) {
 	clientErr, _ = connectWithTLS(clientTLS, serverTLS)
 	require.Error(t, clientErr)
 
-	require.Error(t, clientTLS.VerifyPeerCertificate(nil, nil))
+	require.Nil(t, clientTLS.VerifyPeerCertificate)
+	require.NotNil(t, clientTLS.VerifyConnection)
+	require.Error(t, clientTLS.VerifyConnection(tls.ConnectionState{}))
 }
 
 func TestClientReloadRemovesCertificate(t *testing.T) {
@@ -674,6 +677,81 @@ func TestClientReloadRemovesCertificate(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, cert)
 	require.Empty(t, cert.Certificate)
+}
+
+func TestClientChecksCNOnResumedSession(t *testing.T) {
+	tmpdir := t.TempDir()
+	lg, _ := logger.CreateLoggerForTest(t)
+	certPath := filepath.Join(tmpdir, "cert")
+	keyPath := filepath.Join(tmpdir, "key")
+	caPath := filepath.Join(tmpdir, "ca")
+	require.NoError(t, CreateTLSCertificates(lg, certPath, keyPath, caPath, 2048, DefaultCertExpiration, "tidb"))
+
+	serverCert := NewCert(true)
+	serverCert.SetConfig(config.TLSConfig{Cert: certPath, Key: keyPath})
+	serverTLS, err := serverCert.Reload(lg)
+	require.NoError(t, err)
+
+	clientCert := NewCert(false)
+	clientCert.SetConfig(config.TLSConfig{CA: caPath, CertAllowedCN: []string{"tidb"}})
+	clientTLS, err := clientCert.Reload(lg)
+	require.NoError(t, err)
+	clientTLS = clientTLS.Clone()
+	clientTLS.ServerName = "127.0.0.1"
+	clientTLS.ClientSessionCache = tls.NewLRUClientSessionCache(4)
+
+	_, first := handshakeWithTLS(t, clientTLS, serverTLS)
+	require.False(t, first.DidResume)
+
+	checkedOnResume := false
+	resumeTLS := clientTLS.Clone()
+	origVerify := resumeTLS.VerifyConnection
+	resumeTLS.VerifyConnection = func(cs tls.ConnectionState) error {
+		if cs.DidResume {
+			checkedOnResume = true
+		}
+		return origVerify(cs)
+	}
+	_, resumed := handshakeWithTLS(t, resumeTLS, serverTLS)
+	require.True(t, resumed.DidResume)
+	require.True(t, checkedOnResume)
+
+	clientCert.SetConfig(config.TLSConfig{CA: caPath, CertAllowedCN: []string{"pd"}})
+	rejectedTLS, err := clientCert.Reload(lg)
+	require.NoError(t, err)
+	rejected := rejectedTLS.Clone()
+	rejected.ServerName = "127.0.0.1"
+	rejected.ClientSessionCache = clientTLS.ClientSessionCache
+	clientErr, _ := connectWithTLS(rejected, serverTLS)
+	require.Error(t, clientErr)
+}
+
+func handshakeWithTLS(t *testing.T, ctls, stls *tls.Config) (tls.ConnectionState, tls.ConnectionState) {
+	t.Helper()
+	client, server := net.Pipe()
+	serverErr := make(chan error, 1)
+	var serverState tls.ConnectionState
+	go func() {
+		tlsConn := tls.Server(server, stls)
+		err := tlsConn.Handshake()
+		if err != nil {
+			_ = server.Close()
+			serverErr <- err
+			return
+		}
+		serverState = tlsConn.ConnectionState()
+		_ = tlsConn.Close()
+		serverErr <- nil
+	}()
+
+	tlsConn := tls.Client(client, ctls)
+	require.NoError(t, tlsConn.Handshake())
+	clientState := tlsConn.ConnectionState()
+	// Drain post-handshake records so TLS 1.3 session tickets enter the cache.
+	_, _ = io.Copy(io.Discard, tlsConn)
+	_ = tlsConn.Close()
+	require.NoError(t, <-serverErr)
+	return clientState, serverState
 }
 
 func TestClientReloadPublishesNewConfig(t *testing.T) {

@@ -24,14 +24,6 @@ linters:
         path: _test\.go
       - linters:
           - gosec
-        path: util/security/tls.go
-        text: 'G402:'
-      - linters:
-          - gosec
-        path: util/security/cert.go
-        text: 'G123:|G402:'
-      - linters:
-          - gosec
         path: pkg/proxy/net/auth.go
         text: 'G101:|G401:|G505:'
       - linters:

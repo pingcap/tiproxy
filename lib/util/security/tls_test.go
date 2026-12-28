@@ -5,6 +5,7 @@ package security
 
 import (
 	"crypto/tls"
+	"net"
 	"testing"
 
 	"github.com/pingcap/tiproxy/lib/config"
@@ -54,6 +55,54 @@ func TestParseMinTLSVersion(t *testing.T) {
 		require.NoError(t, err, test.verStr)
 		require.Equal(t, test.verInt, res, test.verStr)
 	}
+}
+
+func TestCreateTLSConfigForTestVerifiesServerCert(t *testing.T) {
+	serverTLS, clientTLS, err := CreateTLSConfigForTest()
+	require.NoError(t, err)
+	require.False(t, clientTLS.InsecureSkipVerify)
+	require.NotNil(t, clientTLS.RootCAs)
+	require.Equal(t, "127.0.0.1", clientTLS.ServerName)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, ln.Close())
+	})
+
+	errCh := make(chan error, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			errCh <- acceptErr
+			return
+		}
+		defer conn.Close()
+		errCh <- tls.Server(conn, serverTLS).Handshake()
+	}()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	require.NoError(t, tls.Client(conn, clientTLS).Handshake())
+	require.NoError(t, conn.Close())
+	require.NoError(t, <-errCh)
+
+	mismatched := clientTLS.Clone()
+	mismatched.ServerName = "other.example"
+	go func() {
+		peer, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			errCh <- acceptErr
+			return
+		}
+		defer peer.Close()
+		errCh <- tls.Server(peer, serverTLS).Handshake()
+	}()
+	conn, err = net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	require.Error(t, tls.Client(conn, mismatched).Handshake())
+	require.NoError(t, conn.Close())
+	<-errCh
 }
 
 func TestBuildClientTLSConfigRejectsMinTLSVersion(t *testing.T) {

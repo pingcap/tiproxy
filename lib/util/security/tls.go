@@ -199,11 +199,16 @@ func CreateTLSConfigForTest() (serverTLSConf *tls.Config, clientTLSConf *tls.Con
 	}
 
 	certpool := x509.NewCertPool()
-	certpool.AppendCertsFromPEM(caPEM)
+	if !certpool.AppendCertsFromPEM(caPEM) {
+		err = errors.New("failed to append test CA")
+		return
+	}
+	// createTempTLS puts 127.0.0.1 and ::1 in the certificate SAN.
+	// Tests that dial another address must override ServerName.
 	clientTLSConf = &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true,
-		RootCAs:            certpool,
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    certpool,
+		ServerName: "127.0.0.1",
 	}
 
 	return
@@ -219,7 +224,8 @@ func BuildClientTLSConfig(logger *zap.Logger, cfg config.TLSConfig) (*tls.Config
 		if cfg.SkipCA {
 			logger.Warn("skip-ca disables server certificate verification; any peer can impersonate the server. Use this only in tests")
 			return &tls.Config{
-				InsecureSkipVerify: true,
+				// skip-ca is an explicit opt-out used by tests and tiproxyctl --insecure.
+				InsecureSkipVerify: true, //nolint:gosec // G402: skip-ca intentionally disables verification
 				MinVersion:         minVer,
 			}, nil
 		}
