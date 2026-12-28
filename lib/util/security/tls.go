@@ -24,10 +24,6 @@ import (
 
 const DefaultCertExpiration = 24 * 90 * time.Hour
 
-// minRSAKeySize is the smallest modulus auto-certs will generate.
-// Smaller requests are raised so a config cannot mint a 1024-bit key.
-const minRSAKeySize = 2048
-
 func CreateTLSCertificates(logger *zap.Logger, certpath, keypath, capath string, rsaKeySize int, expiration time.Duration, commonName string) error {
 	logger = logger.With(zap.String("cert", certpath), zap.String("key", keypath), zap.String("ca", capath), zap.Int("rsaKeySize", rsaKeySize))
 
@@ -89,22 +85,13 @@ func createTempTLSWithSAN(rsaKeySize int, expiration time.Duration, commonName s
 	}
 	if rsaKeySize <= 0 {
 		rsaKeySize = 4096
-	} else if rsaKeySize < minRSAKeySize {
-		rsaKeySize = minRSAKeySize
+	} else if rsaKeySize < 1024 {
+		rsaKeySize = 1024
 	}
 
-	caSerial, err := randomSerialNumber()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	caKeyID, err := randomSubjectKeyID()
-	if err != nil {
-		return nil, nil, nil, err
-	}
 	// set up our CA certificate
 	ca := &x509.Certificate{
-		SerialNumber: caSerial,
-		SubjectKeyId: caKeyID,
+		SerialNumber: big.NewInt(2019),
 		Subject: pkix.Name{
 			Organization:  []string{"Company, INC."},
 			Country:       []string{"US"},
@@ -142,17 +129,9 @@ func createTempTLSWithSAN(rsaKeySize int, expiration time.Duration, commonName s
 		return nil, nil, nil, err
 	}
 
-	certSerial, err := randomSerialNumber()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	certKeyID, err := randomSubjectKeyID()
-	if err != nil {
-		return nil, nil, nil, err
-	}
 	// set up our server certificate
 	cert := &x509.Certificate{
-		SerialNumber: certSerial,
+		SerialNumber: big.NewInt(2019),
 		Subject: pkix.Name{
 			Organization:  []string{"Company, INC."},
 			Country:       []string{"US"},
@@ -166,7 +145,7 @@ func createTempTLSWithSAN(rsaKeySize int, expiration time.Duration, commonName s
 		IPAddresses:  ips,
 		NotBefore:    time.Now(),
 		NotAfter:     time.Now().Add(expiration),
-		SubjectKeyId: certKeyID,
+		SubjectKeyId: []byte{1, 2, 3, 4, 6},
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 	}
@@ -198,26 +177,6 @@ func createTempTLSWithSAN(rsaKeySize int, expiration time.Duration, commonName s
 	}
 
 	return certPEM.Bytes(), keyPEM.Bytes(), caPEM.Bytes(), nil
-}
-
-func randomSerialNumber() (*big.Int, error) {
-	limit := new(big.Int).Lsh(big.NewInt(1), 128)
-	serial, err := rand.Int(rand.Reader, limit)
-	if err != nil {
-		return nil, err
-	}
-	if serial.Sign() == 0 {
-		serial = big.NewInt(1)
-	}
-	return serial, nil
-}
-
-func randomSubjectKeyID() ([]byte, error) {
-	id := make([]byte, 20)
-	if _, err := rand.Read(id); err != nil {
-		return nil, err
-	}
-	return id, nil
 }
 
 // CreateTLSConfigForTest is from https://gist.github.com/shaneutt/5e1995295cff6721c89a71d13a71c251.
