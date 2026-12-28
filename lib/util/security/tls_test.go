@@ -102,7 +102,7 @@ func TestCreateTLSConfigForTestVerifiesServerCert(t *testing.T) {
 	require.NoError(t, err)
 	require.Error(t, tls.Client(conn, mismatched).Handshake())
 	require.NoError(t, conn.Close())
-	<-errCh
+	require.Error(t, <-errCh)
 }
 
 func TestBuildClientTLSConfigRejectsMinTLSVersion(t *testing.T) {

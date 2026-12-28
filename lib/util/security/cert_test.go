@@ -649,6 +649,58 @@ func TestClientVerifiesServerNameAndCN(t *testing.T) {
 	require.Error(t, clientTLS.VerifyConnection(tls.ConnectionState{}))
 }
 
+func TestServerNoCAIgnoresAllowedCN(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert")
+	keyPath := filepath.Join(dir, "key")
+	caPath := filepath.Join(dir, "ca")
+	require.NoError(t, CreateTLSCertificates(lg, certPath, keyPath, caPath, 2048, DefaultCertExpiration, ""))
+
+	serverCert := NewCert(true)
+	serverCert.SetConfig(config.TLSConfig{
+		Cert:          certPath,
+		Key:           keyPath,
+		CertAllowedCN: []string{"tidb"},
+	})
+	serverTLS, err := serverCert.Reload(lg)
+	require.NoError(t, err)
+	require.Equal(t, tls.NoClientCert, serverTLS.ClientAuth)
+	require.Nil(t, serverTLS.VerifyConnection)
+
+	clientCert := NewCert(false)
+	clientCert.SetConfig(config.TLSConfig{CA: caPath})
+	clientTLS, err := clientCert.Reload(lg)
+	require.NoError(t, err)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, ln.Close())
+	})
+
+	errCh := make(chan error, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			errCh <- acceptErr
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		errCh <- tls.Server(conn, serverTLS).Handshake()
+	}()
+
+	clientTLS = clientTLS.Clone()
+	clientTLS.ServerName = "127.0.0.1"
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 3*time.Second)
+	require.NoError(t, err)
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	require.NoError(t, tls.Client(conn, clientTLS).Handshake())
+	require.NoError(t, conn.Close())
+	require.NoError(t, <-errCh)
+}
+
 func TestClientReloadRemovesCertificate(t *testing.T) {
 	lg, _ := logger.CreateLoggerForTest(t)
 	dir := t.TempDir()

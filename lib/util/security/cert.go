@@ -175,12 +175,6 @@ func (ci *CertInfo) buildServerConfig(lg *zap.Logger) (*tls.Config, error) {
 		MinVersion:           minVer,
 		GetCertificate:       ci.getCert,
 		GetClientCertificate: ci.getClientCert,
-		VerifyConnection: func(cs tls.ConnectionState) error {
-			if err := ci.verifyCA(rawCertsFromPeer(cs.PeerCertificates)); err != nil {
-				return err
-			}
-			return verifyCommonName(cfg.CertAllowedCN, cs.VerifiedChains)
-		},
 	}
 
 	var certPEM, keyPEM []byte
@@ -248,6 +242,15 @@ func (ci *CertInfo) buildServerConfig(lg *zap.Logger) (*tls.Config, error) {
 		tcfg.ClientAuth = tls.RequestClientCert
 	} else {
 		tcfg.ClientAuth = tls.RequireAnyClientCert
+	}
+	// VerifyConnection runs even when ClientAuth is NoClientCert. Attach it only
+	// after a CA is configured, so a leftover cert-allowed-cn cannot reject
+	// handshakes that do not authenticate clients.
+	tcfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if err := ci.verifyCA(rawCertsFromPeer(cs.PeerCertificates)); err != nil {
+			return err
+		}
+		return verifyCommonName(cfg.CertAllowedCN, cs.VerifiedChains)
 	}
 
 	return tcfg, nil
