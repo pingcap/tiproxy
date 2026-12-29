@@ -110,7 +110,7 @@ func openedFilePath(file *os.File) (string, error) {
 	case "linux":
 		path, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(int(file.Fd())))
 		if err != nil {
-			return "", errors.WithStack(err)
+			return "", errors.Wrapf(err, "resolve opened secret file through /proc; directory check requires procfs")
 		}
 		return path, nil
 	case "darwin":

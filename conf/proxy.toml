@@ -152,11 +152,15 @@ redact-info-log = true
 # To rotate, keep the current key file, write the replacement to a different
 # file, point encryption-key-path at the new file, and add the old path to
 # encryption-previous-key-paths. Keep the old key until every capture signed
-# with it has expired. If a key is compromised, rotate it, keep the old key
-# only long enough to recapture or retire those files, then remove the previous
-# path. Replacing TLS certificate and private-key files rotates the certificate
-# TiProxy presents. Peers reject a leaked certificate only after revocation is
-# enforced by those peers or the trust store is changed.
+# with it has expired. To drop the last previous key, set
+# encryption-previous-key-paths = [] and reload; omitting the setting keeps the
+# previous list. If a key is compromised, rotate it, then stop or wait for
+# running captures before retiring files signed with the leaked key. A running
+# capture keeps the key loaded at start and may still sign its final metadata
+# with that key after a reload. Then recapture or retire those files and remove
+# the previous path. Replacing TLS certificate and private-key files rotates
+# the certificate TiProxy presents. Peers reject a leaked certificate only
+# after revocation is enforced by those peers or the trust store is changed.
 # encryption-key-path = "/var/lib/tiproxy/traffic.key"
 # encryption-previous-key-paths = ["/var/lib/tiproxy/traffic.key.1"]
 
