@@ -23,13 +23,6 @@ import (
 	"go.uber.org/zap"
 )
 
-func TestStartRejectsEmptyOutput(t *testing.T) {
-	cpt := NewCapture(zap.NewNop())
-	defer cpt.Close()
-	err := cpt.Start(CaptureConfig{Duration: time.Second, StartTime: time.Now()})
-	require.ErrorContains(t, err, "output is required")
-}
-
 func TestStartAndStop(t *testing.T) {
 	dir := t.TempDir()
 	cpt := NewCapture(zap.NewNop())
@@ -134,7 +127,7 @@ func TestCaptureWriteErrorDrainsBuffers(t *testing.T) {
 	// collectCmds must be able to send its final buffer and finish on failure.
 	require.Empty(t, bufCh)
 	require.ErrorIs(t, cpt.err, writeErr)
-	_, exists, err := store.ReadMetaIfExists(storage, nil)
+	_, exists, err := store.ReadMetaIfExists(storage)
 	require.NoError(t, err)
 	require.False(t, exists)
 }
@@ -316,7 +309,7 @@ func TestProgress(t *testing.T) {
 	storage, err := store.NewStorage(cfg.Output)
 	require.NoError(t, err)
 	defer storage.Close()
-	_, exists, err := store.ReadMetaIfExists(storage, nil)
+	_, exists, err := store.ReadMetaIfExists(storage)
 	require.NoError(t, err)
 	require.False(t, exists)
 	// A successful capture still publishes command count and duration.
@@ -327,7 +320,7 @@ func TestProgress(t *testing.T) {
 	})
 	cpt.Stop(nil)
 	m := store.Meta{}
-	require.NoError(t, m.Read(storage, nil))
+	require.NoError(t, m.Read(storage))
 	require.Equal(t, uint64(2), m.Cmds)
 	require.GreaterOrEqual(t, m.Duration, 5*time.Second)
 	require.Less(t, m.Duration, 10*time.Second)

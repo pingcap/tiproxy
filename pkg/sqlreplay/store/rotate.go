@@ -123,7 +123,7 @@ func (w *rotateWriter) flush(force bool) error {
 	// plaintext -> gzip (optional) -> AES-GCM (optional) -> file.
 	// Encryption is the outer layer so authentication runs before decompression.
 	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
-	fileWriter, err := createTrafficFile(ctx, w.storage, fileName, &storeapi.WriterOption{}, w.cfg.AllowedDirs)
+	fileWriter, err := w.storage.Create(ctx, fileName, &storeapi.WriterOption{})
 	cancel()
 	if err != nil {
 		return errors.WithStack(err)
@@ -156,7 +156,7 @@ func (w *rotateWriter) flush(force bool) error {
 func (w *rotateWriter) removeIncomplete(name string, cause error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
 	defer cancel()
-	if err := deleteTrafficFile(ctx, w.storage, name, w.cfg.AllowedDirs); err != nil {
+	if err := w.storage.DeleteFile(ctx, name); err != nil {
 		w.lg.Warn("failed to remove incomplete traffic file", zap.String("file", name), zap.Error(err))
 		w.cleanupErr = errors.Errorf("%w: %w", cause, errors.Wrapf(err, "remove incomplete traffic file %s failed", name))
 		return w.cleanupErr
@@ -416,7 +416,7 @@ func (r *rotateReader) openFileLoop(ctx context.Context) error {
 			return err
 		}
 		// Storage implementations handle retries and timeouts inside Open.
-		fr, err := openTrafficFile(ctx, r.storage, minFileName, &storeapi.ReaderOption{}, r.cfg.AllowedDirs)
+		fr, err := r.storage.Open(ctx, minFileName, &storeapi.ReaderOption{})
 		if err != nil {
 			if fr != nil {
 				_ = fr.Close()

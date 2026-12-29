@@ -48,23 +48,23 @@ func NewMeta(duration time.Duration, cmds, filteredCmds uint64, EncryptMethod st
 	}
 }
 
-func (m *Meta) Write(externalStorage storeapi.Storage, allowedDirs []string) error {
+func (m *Meta) Write(externalStorage storeapi.Storage) error {
 	b, err := json.Marshal(m)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
 	defer cancel()
-	if err = writeTrafficFile(ctx, externalStorage, metaFile, b, allowedDirs); err != nil {
+	if err = externalStorage.WriteFile(ctx, metaFile, b); err != nil {
 		return errors.WithStack(err)
 	}
 	return nil
 }
 
-func (m *Meta) Read(externalStorage storeapi.Storage, allowedDirs []string) error {
+func (m *Meta) Read(externalStorage storeapi.Storage) error {
 	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
 	defer cancel()
-	b, err := readTrafficFile(ctx, externalStorage, metaFile, allowedDirs)
+	b, err := externalStorage.ReadFile(ctx, metaFile)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -75,9 +75,9 @@ func (m *Meta) Read(externalStorage storeapi.Storage, allowedDirs []string) erro
 }
 
 // ReadMetaIfExists reads meta when the file is present.
-func ReadMetaIfExists(externalStorage storeapi.Storage, allowedDirs []string) (*Meta, bool, error) {
+func ReadMetaIfExists(externalStorage storeapi.Storage) (*Meta, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
-	exists, err := trafficFileExists(ctx, externalStorage, metaFile, allowedDirs)
+	exists, err := externalStorage.FileExists(ctx, metaFile)
 	cancel()
 	if err != nil {
 		return nil, false, errors.Wrapf(err, "check meta file failed")
@@ -86,7 +86,7 @@ func ReadMetaIfExists(externalStorage storeapi.Storage, allowedDirs []string) (*
 		return nil, false, nil
 	}
 	m := new(Meta)
-	if err = m.Read(externalStorage, allowedDirs); err != nil {
+	if err = m.Read(externalStorage); err != nil {
 		return nil, true, err
 	}
 	return m, true, nil
@@ -158,10 +158,10 @@ func IndexTrafficFiles(files []FileInfo) (map[string]int64, error) {
 	return indexed, nil
 }
 
-func PreCheckMeta(externalStorage storeapi.Storage, allowedDirs []string) error {
+func PreCheckMeta(externalStorage storeapi.Storage) error {
 	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
 	defer cancel()
-	exists, err := trafficFileExists(ctx, externalStorage, metaFile, allowedDirs)
+	exists, err := externalStorage.FileExists(ctx, metaFile)
 	if err != nil {
 		return errors.Wrapf(err, "check meta file failed")
 	}

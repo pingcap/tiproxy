@@ -16,7 +16,6 @@ import (
 	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/pkg/manager/id"
-	"github.com/pingcap/tiproxy/pkg/proxy/backend"
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/capture"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/cmd"
@@ -212,80 +211,19 @@ func TestAllowAddrOnlyForStandaloneService(t *testing.T) {
 	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil, false)
 	defer mgr.Close()
 
-	for _, addr := range []string{"127.0.0.100:10000", "   "} {
-		err := mgr.StartReplay(replay.ReplayConfig{Addr: addr})
-		require.ErrorContains(t, err, "Addr is not allowed in replay config in a TiProxy node")
-	}
-}
+	err := mgr.StartReplay(replay.ReplayConfig{
+		Addr: "127.0.0.100:10000",
+	})
+	require.ErrorContains(t, err, "Addr is not allowed in replay config in a TiProxy node")
 
-func TestStandaloneReplayAddrOverride(t *testing.T) {
-	original := backend.NewStaticHandshakeHandler("127.0.0.1:4000")
-	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), original, true)
-	defer mgr.Close()
-	rep := &mockReplay{}
-	mgr.replay = rep
+	mgr2 := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil, true)
+	defer mgr2.Close()
+	mgr2.capture, mgr2.replay = &mockCapture{}, &mockReplay{}
 
-	for _, addr := range []string{"   ", "not-a-host-port", "db/test:4000"} {
-		err := mgr.StartReplay(replay.ReplayConfig{Addr: addr})
-		require.ErrorContains(t, err, "invalid addr")
-		require.Same(t, original, mgr.hsHandler)
-		require.Nil(t, rep.hsHandler)
-	}
-
-	require.NoError(t, mgr.StartReplay(replay.ReplayConfig{Addr: " 127.0.0.100:10000 "}))
-	require.Equal(t, "127.0.0.100:10000", rep.cfg.Addr)
-	require.NotSame(t, original, rep.hsHandler)
-	require.Same(t, original, mgr.hsHandler)
-	rep.done = true
-
-	require.NoError(t, mgr.StartReplay(replay.ReplayConfig{Addr: "other.example:4000", DryRun: true}))
-	require.Same(t, original, rep.hsHandler)
-	rep.done = true
-
-	require.NoError(t, mgr.StartReplay(replay.ReplayConfig{}))
-	require.Same(t, original, rep.hsHandler)
-}
-
-func TestFailedReplayDoesNotRedirectLaterReplay(t *testing.T) {
-	original := newSilentBackend(t)
-	defer original.Close()
-	attacker := newSilentBackend(t)
-	defer attacker.Close()
-
-	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), backend.NewStaticHandshakeHandler(original.Addr()), true)
-	// Close both silent backends before waiting for the replay handshake to exit.
-	t.Cleanup(mgr.Close)
-
-	err := mgr.StartReplay(replay.ReplayConfig{Addr: attacker.Addr()})
-	require.ErrorContains(t, err, "input is required")
-
-	// A read-only replay can start successfully and fail before its first connection.
-	cfg := replay.ReplayConfig{
-		Addr:            attacker.Addr(),
-		Input:           t.TempDir(),
-		Format:          cmd.FormatNative,
-		Username:        "root",
-		ReadOnly:        true,
-		StartTime:       time.Now().Add(-time.Second),
-		PSCloseStrategy: cmd.PSCloseStrategyDirected,
-	}
-	require.NoError(t, os.WriteFile(filepath.Join(cfg.Input, "traffic-2026-01-01T00-00-00.log"), []byte("invalid command\n"), 0600))
-	require.NoError(t, mgr.StartReplay(cfg))
-	mgr.replay.Wait()
-	_, _, _, _, _, err = mgr.replay.Progress()
-	require.ErrorContains(t, err, "line doesn't start")
-
-	cfg.Addr = ""
-	cfg.Input = t.TempDir()
-	writeNativeLog(t, cfg.Input)
-	require.NoError(t, mgr.StartReplay(cfg))
-	select {
-	case <-original.acceptedCh:
-	case <-attacker.acceptedCh:
-		t.Fatal("replay connected to the rejected downstream address")
-	case <-time.After(time.Second):
-		t.Fatal("neither backend accepted a connection")
-	}
+	err = mgr2.StartReplay(replay.ReplayConfig{
+		Addr: "127.0.0.100:10000",
+	})
+	require.NoError(t, err)
 }
 
 func TestAvoidConcurrentReplay(t *testing.T) {

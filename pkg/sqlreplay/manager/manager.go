@@ -6,7 +6,6 @@ package manager
 import (
 	"crypto/tls"
 	"encoding/json"
-	"slices"
 	"sync"
 	"time"
 
@@ -105,31 +104,6 @@ func (jm *jobManager) runningJob() Job {
 	return nil
 }
 
-func (jm *jobManager) allowedDirs() []string {
-	if jm.cfgGetter == nil {
-		return nil
-	}
-	current := jm.cfgGetter.GetConfig()
-	if current == nil {
-		return nil
-	}
-	return slices.Clone(current.TrafficReplay.AllowedDirs)
-}
-
-// jobAllowedDirs keeps an API snapshot when the caller already set one.
-// A nil list is filled from the current config. An empty CLI snapshot stays nil
-// so one-shot replay is not treated as a service allowlist.
-func (jm *jobManager) jobAllowedDirs(current []string) []string {
-	if current != nil {
-		return current
-	}
-	dirs := jm.allowedDirs()
-	if len(dirs) == 0 {
-		return nil
-	}
-	return dirs
-}
-
 func (jm *jobManager) StartCapture(cfg capture.CaptureConfig) error {
 	jm.mu.Lock()
 	defer jm.mu.Unlock()
@@ -138,7 +112,6 @@ func (jm *jobManager) StartCapture(cfg capture.CaptureConfig) error {
 	if running != nil {
 		return errors.Errorf("a job is running: %s", running.String())
 	}
-	cfg.AllowedDirs = jm.jobAllowedDirs(cfg.AllowedDirs)
 	newJob := &captureJob{
 		job: job{
 			// cfg.StartTime may act as the job ID in a TiProxy cluster.
@@ -164,23 +137,15 @@ func (jm *jobManager) StartReplay(cfg replay.ReplayConfig) error {
 		return errors.Errorf("a job is running: %s", running.String())
 	}
 
-	hsHandler := jm.hsHandler
-	if cfg.Addr != "" {
+	if len(cfg.Addr) > 0 {
 		if !jm.isStandalonePlayer {
 			return errors.Errorf("Addr is not allowed in replay config in a TiProxy node")
 		}
-		addr, err := replay.NormalizeAddr(cfg.Addr)
-		if err != nil {
-			return err
-		}
-		cfg.Addr = addr
-		if !cfg.DryRun {
-			hsHandler = backend.NewStaticHandshakeHandler(addr)
-		}
+		// override the hsHandler
+		jm.hsHandler = backend.NewStaticHandshakeHandler(cfg.Addr)
 	}
 
 	cfg.ConfigGetter = jm.cfgGetter
-	cfg.AllowedDirs = jm.jobAllowedDirs(cfg.AllowedDirs)
 	newJob := &replayJob{
 		job: job{
 			// cfg.StartTime may act as the job ID in a TiProxy cluster.
@@ -190,7 +155,7 @@ func (jm *jobManager) StartReplay(cfg replay.ReplayConfig) error {
 	}
 	current := jm.cfgGetter.GetConfig()
 	// TODO: support update configs online
-	err := jm.replay.Start(cfg, jm.certManager.SQLTLS(), hsHandler, &backend.BCConfig{
+	err := jm.replay.Start(cfg, jm.certManager.SQLTLS(), jm.hsHandler, &backend.BCConfig{
 		ProxyProtocol:       current.Proxy.ProxyProtocol != "",
 		RequireBackendTLS:   current.Security.RequireBackendTLS,
 		GetBackendTLSConfig: jm.certManager.SQLTLS,

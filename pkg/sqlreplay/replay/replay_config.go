@@ -5,12 +5,8 @@ package replay
 
 import (
 	"encoding/json"
-	"net"
-	"net/netip"
 	"net/url"
 	"os"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -66,7 +62,7 @@ type ReplayConfig struct {
 	ReplayerIndex uint64
 	// OutputPath is the path to output replayed sql.
 	OutputPath string
-	// Addr overrides the standalone replayer's downstream for this job only.
+	// Addr is the downstream address to connect to
 	Addr string
 	// FilterCommandWithRetry indicates whether to filter out commands that are retries according to the audit log.
 	FilterCommandWithRetry bool
@@ -76,10 +72,6 @@ type ReplayConfig struct {
 	UserAllowlist []string
 	// WaitOnEOF indicates whether the replayer waits for the next file when no more files.
 	WaitOnEOF bool
-	// AllowedDirs is the traffic-path allowlist snapshotted when the job starts.
-	// Nil means a one-shot caller with no allowlist. A non-nil empty list allows
-	// no local input directory.
-	AllowedDirs []string `json:"-"`
 	// ConfigGetter reads the current config while report rows and exec info logs are written.
 	ConfigGetter config.ConfigGetter `json:"-"`
 	// the following fields are for testing
@@ -101,61 +93,6 @@ func (cfg ReplayConfig) redactInfoLog() config.RedactInfoLogType {
 		return config.RedactInfoLogOn
 	}
 	return current.Security.RedactInfoLog
-}
-
-var (
-	replayHostLabel = regexp.MustCompile(`^[a-zA-Z0-9_]([a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?$`)
-	replayIPZone    = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
-)
-
-// NormalizeAddr trims and validates a downstream host:port without resolving it.
-func NormalizeAddr(addr string) (string, error) {
-	addr = strings.TrimSpace(addr)
-	if !validReplayAddr(addr) {
-		return "", errors.New("invalid addr: expected host:port with a port between 1 and 65535")
-	}
-	return addr, nil
-}
-
-func validReplayAddr(addr string) bool {
-	if ap, err := netip.ParseAddrPort(addr); err == nil {
-		zone := ap.Addr().Zone()
-		return ap.Port() != 0 && (zone == "" || replayIPZone.MatchString(zone))
-	}
-
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	if n, parseErr := strconv.ParseUint(port, 10, 16); parseErr == nil {
-		if n == 0 {
-			return false
-		}
-	} else if len(port) == 0 || (port[0] < 'A' || port[0] > 'Z') && (port[0] < 'a' || port[0] > 'z') {
-		return false
-	} else if p, lookupErr := net.LookupPort("tcp", port); lookupErr != nil || p == 0 {
-		// Accept a service name that the host services database maps to a nonzero port.
-		return false
-	}
-	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
-		zone := ip.Zone()
-		return zone == "" || replayIPZone.MatchString(zone)
-	}
-	// Brackets are only valid around an IP address.
-	if strings.HasPrefix(addr, "[") {
-		return false
-	}
-	// Don't accept a malformed IPv4 literal as a DNS name.
-	host = strings.TrimSuffix(host, ".")
-	if len(host) > 253 || strings.Trim(host, "0123456789.") == "" {
-		return false
-	}
-	for label := range strings.SplitSeq(host, ".") {
-		if !replayHostLabel.MatchString(label) {
-			return false
-		}
-	}
-	return true
 }
 
 func (cfg *ReplayConfig) Validate() ([]storeapi.Storage, error) {
@@ -263,7 +200,7 @@ func (cfg *ReplayConfig) LoadFromCheckpoint() error {
 		return nil
 	}
 
-	file, err := store.OpenLocalFile(cfg.CheckPointFilePath, os.O_RDONLY, 0, cfg.AllowedDirs)
+	file, err := os.Open(cfg.CheckPointFilePath)
 	if err != nil {
 		// Allow the file to not exist.
 		if os.IsNotExist(err) {

@@ -73,11 +73,10 @@ func (m *mockCapture) Start(capture.CaptureConfig) error {
 var _ replay.Replay = (*mockReplay)(nil)
 
 type mockReplay struct {
-	progress  float64
-	err       error
-	done      bool
-	cfg       replay.ReplayConfig
-	hsHandler backend.HandshakeHandler
+	progress float64
+	err      error
+	done     bool
+	cfg      replay.ReplayConfig
 }
 
 func (m *mockReplay) Close() {
@@ -92,7 +91,6 @@ func (m *mockReplay) Wait() {
 
 func (m *mockReplay) Start(cfg replay.ReplayConfig, backendTLSConfig *tls.Config, hsHandler backend.HandshakeHandler, bcConfig *backend.BCConfig) error {
 	m.cfg = cfg
-	m.hsHandler = hsHandler
 	m.progress = 0
 	m.err = nil
 	m.done = false

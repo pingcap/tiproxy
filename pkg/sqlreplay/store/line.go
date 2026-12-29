@@ -20,8 +20,6 @@ type WriterCfg struct {
 	EncryptionKey    []byte
 	FileSize         int
 	Compress         bool
-	// AllowedDirs is the traffic-path allowlist used when writing local files.
-	AllowedDirs []string
 }
 
 // NewWriter just wraps the rotate writer. It doesn't use a buffer because Capture writes data in a big batch.
@@ -42,8 +40,6 @@ type ReaderCfg struct {
 	// A non-nil map, including an empty one, skips files that are not listed.
 	// Listed files whose size differs from the map fail the read.
 	FileList map[string]int64
-	// AllowedDirs is the traffic-path allowlist used when opening local files.
-	AllowedDirs []string
 }
 
 var _ cmd.LineReader = (*loader)(nil)

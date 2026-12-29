@@ -66,7 +66,7 @@ func TestTraffic(t *testing.T) {
 		require.Equal(t, "capture", mgr.curJob)
 		startTime := mgr.captureCfg.StartTime
 		require.False(t, startTime.IsZero())
-		require.Equal(t, capture.CaptureConfig{Duration: time.Hour, Output: captureDir, Compress: true, StartTime: startTime, AllowedDirs: []string{captureRoot, replayRoot}}, mgr.captureCfg)
+		require.Equal(t, capture.CaptureConfig{Duration: time.Hour, Output: captureDir, Compress: true, StartTime: startTime}, mgr.captureCfg)
 	})
 	// cancel succeeds
 	doHTTP(t, http.MethodPost, "/api/traffic/cancel", httpOpts{}, func(t *testing.T, r *http.Response) {
@@ -88,7 +88,7 @@ func TestTraffic(t *testing.T) {
 		require.Equal(t, "capture started", string(all))
 		require.Equal(t, "capture", mgr.curJob)
 		require.Equal(t, capture.CaptureConfig{Duration: time.Hour, Output: captureDir, EncryptionMethod: "aes256-ctr", Compress: false,
-			StartTime: mgr.captureCfg.StartTime, AllowedDirs: []string{captureRoot, replayRoot}}, mgr.captureCfg)
+			StartTime: mgr.captureCfg.StartTime}, mgr.captureCfg)
 	})
 	// job is running error
 	doHTTP(t, http.MethodPost, "/api/traffic/replay", httpOpts{
@@ -123,7 +123,7 @@ func TestTraffic(t *testing.T) {
 		require.Equal(t, "replay", mgr.curJob)
 		startTime := mgr.replayCfg.StartTime
 		require.False(t, startTime.IsZero())
-		require.Equal(t, replay.ReplayConfig{Input: replayDir, Username: "u1", Password: "p1", Speed: 2.0, StartTime: startTime, PSCloseStrategy: cmd.PSCloseStrategyDirected, UserAllowlist: []string{"root", "app"}, AllowedDirs: []string{captureRoot, replayRoot}}, mgr.replayCfg)
+		require.Equal(t, replay.ReplayConfig{Input: replayDir, Username: "u1", Password: "p1", Speed: 2.0, StartTime: startTime, PSCloseStrategy: cmd.PSCloseStrategyDirected, UserAllowlist: []string{"root", "app"}}, mgr.replayCfg)
 	})
 	// show succeeds
 	doHTTP(t, http.MethodGet, "/api/traffic/show", httpOpts{}, func(t *testing.T, r *http.Response) {
@@ -195,7 +195,6 @@ func TestTrafficPathRejected(t *testing.T) {
 			DryRun:             true,
 			PSCloseStrategy:    cmd.PSCloseStrategyDirected,
 			StartTime:          mgr.replayCfg.StartTime,
-			AllowedDirs:        []string{root, other},
 		}, mgr.replayCfg)
 	})
 }
@@ -255,36 +254,6 @@ func TestReplayPasswordTransportOK(t *testing.T) {
 func cancelJob(t *testing.T, doHTTP doHTTPFunc) {
 	doHTTP(t, http.MethodPost, "/api/traffic/cancel", httpOpts{}, func(t *testing.T, r *http.Response) {
 		require.Equal(t, http.StatusOK, r.StatusCode)
-	})
-}
-
-func TestTrafficReplayRejectsInvalidAddr(t *testing.T) {
-	server, doHTTP := createServer(t)
-	cfg := server.mgr.CfgMgr.GetConfig()
-	cfg.EnableTrafficReplay = true
-	root := t.TempDir()
-	cfg.TrafficReplay.AllowedDirs = []string{root}
-	mgr := server.mgr.ReplayJobMgr.(*mockReplayJobManager)
-
-	postReplay := func(addr string, check func(*testing.T, *http.Response)) {
-		doHTTP(t, http.MethodPost, "/api/traffic/replay", httpOpts{
-			reader: cli.GetFormReader(map[string]string{"input": root, "addr": addr, "dryrun": "true"}),
-			header: map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
-		}, check)
-	}
-	for _, addr := range []string{"   ", "not-a-host-port", "db/test:4000", ":4000", "127.0.0.1:0"} {
-		postReplay(addr, func(t *testing.T, r *http.Response) {
-			require.Equal(t, http.StatusBadRequest, r.StatusCode)
-			all, err := io.ReadAll(r.Body)
-			require.NoError(t, err)
-			require.Contains(t, string(all), "invalid addr")
-			require.Empty(t, mgr.curJob)
-		})
-	}
-
-	postReplay(" 127.0.0.1:4000 ", func(t *testing.T, r *http.Response) {
-		require.Equal(t, http.StatusOK, r.StatusCode)
-		require.Equal(t, "127.0.0.1:4000", mgr.replayCfg.Addr)
 	})
 }
 
