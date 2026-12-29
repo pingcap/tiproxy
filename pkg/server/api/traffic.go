@@ -6,6 +6,7 @@ package api
 import (
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +40,7 @@ func (h *Server) TrafficCapture(c *gin.Context) {
 		return
 	}
 	cfg.Output = output
+	cfg.AllowedDirs = snapshotAllowedDirs(globalCfg.TrafficReplay.AllowedDirs)
 	if durationStr := c.PostForm("duration"); durationStr != "" {
 		duration, err := time.ParseDuration(durationStr)
 		if err != nil {
@@ -91,6 +93,7 @@ func (h *Server) TrafficReplay(c *gin.Context) {
 		return
 	}
 	cfg.Input = input
+	cfg.AllowedDirs = snapshotAllowedDirs(globalCfg.TrafficReplay.AllowedDirs)
 	if speedStr := c.PostForm("speed"); speedStr != "" {
 		speed, err := strconv.ParseFloat(speedStr, 64)
 		if err != nil {
@@ -243,6 +246,13 @@ func replayPasswordTransportOK(r *http.Request) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func snapshotAllowedDirs(dirs []string) []string {
+	if len(dirs) == 0 {
+		return []string{}
+	}
+	return slices.Clone(dirs)
 }
 
 // trafficPathForLog keeps object-store URLs out of the log. Those URLs can carry keys.

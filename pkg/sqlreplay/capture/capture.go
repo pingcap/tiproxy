@@ -68,6 +68,10 @@ type CaptureConfig struct {
 	Output           string
 	EncryptionMethod string
 	KeyFile          string
+	// AllowedDirs is the traffic-path allowlist snapshotted when the job starts.
+	// Nil means a one-shot caller with no allowlist. A non-nil empty list allows
+	// no local output directory.
+	AllowedDirs []string
 	// It's specified when executing with the statement `TRAFFIC CAPTURE` so that all TiProxy instances
 	// use the same start time and the time acts as the job ID.
 	StartTime          time.Time
@@ -89,7 +93,7 @@ func (cfg *CaptureConfig) Validate() (storeapi.Storage, error) {
 	if err != nil {
 		return storage, err
 	}
-	if err = store.PreCheckMeta(storage); err != nil {
+	if err = store.PreCheckMeta(storage, cfg.AllowedDirs); err != nil {
 		return storage, err
 	}
 	if cfg.Duration == 0 {
@@ -157,7 +161,9 @@ func NewCapture(lg *zap.Logger) *capture {
 func (c *capture) Start(cfg CaptureConfig) error {
 	storage, err := cfg.Validate()
 	if err != nil {
-		storage.Close()
+		if storage != nil {
+			storage.Close()
+		}
 		return err
 	}
 
@@ -271,6 +277,7 @@ func (c *capture) flushBuffer(bufCh <-chan *bytes.Buffer) {
 			EncryptionMethod: c.cfg.EncryptionMethod,
 			EncryptionKey:    c.cfg.encryptionKey,
 			Compress:         c.cfg.Compress,
+			AllowedDirs:      c.cfg.AllowedDirs,
 		})
 		if err != nil {
 			c.lg.Error("failed to create capture writer", zap.Error(err))
@@ -469,7 +476,7 @@ func (c *capture) writeMeta(storage storeapi.Storage, duration time.Duration, cm
 			return
 		}
 	}
-	if err := meta.Write(storage); err != nil {
+	if err := meta.Write(storage, c.cfg.AllowedDirs); err != nil {
 		c.lg.Error("failed to write meta", zap.Error(err))
 		c.stop(errors.Wrapf(err, "failed to write meta"))
 	}

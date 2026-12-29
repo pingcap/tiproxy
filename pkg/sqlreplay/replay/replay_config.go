@@ -5,6 +5,7 @@ package replay
 
 import (
 	"encoding/json"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -76,6 +77,8 @@ type ReplayConfig struct {
 	// WaitOnEOF indicates whether the replayer waits for the next file when no more files.
 	WaitOnEOF bool
 	// AllowedDirs is the traffic-path allowlist snapshotted when the job starts.
+	// Nil means a one-shot caller with no allowlist. A non-nil empty list allows
+	// no local input directory.
 	AllowedDirs []string `json:"-"`
 	// ConfigGetter reads the current config while report rows and exec info logs are written.
 	ConfigGetter config.ConfigGetter `json:"-"`
@@ -120,9 +123,26 @@ func validReplayAddr(addr string) bool {
 		return ap.Port() != 0 && (zone == "" || replayIPZone.MatchString(zone))
 	}
 
-	host, port, _ := strings.Cut(addr, ":")
-	n, err := strconv.ParseUint(port, 10, 16)
-	if err != nil || n == 0 {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if n, parseErr := strconv.ParseUint(port, 10, 16); parseErr == nil {
+		if n == 0 {
+			return false
+		}
+	} else if len(port) == 0 || (port[0] < 'A' || port[0] > 'Z') && (port[0] < 'a' || port[0] > 'z') {
+		return false
+	} else if p, lookupErr := net.LookupPort("tcp", port); lookupErr != nil || p == 0 {
+		// Accept a service name that the host services database maps to a nonzero port.
+		return false
+	}
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		zone := ip.Zone()
+		return zone == "" || replayIPZone.MatchString(zone)
+	}
+	// Brackets are only valid around an IP address.
+	if strings.HasPrefix(addr, "[") {
 		return false
 	}
 	// Don't accept a malformed IPv4 literal as a DNS name.
@@ -243,7 +263,7 @@ func (cfg *ReplayConfig) LoadFromCheckpoint() error {
 		return nil
 	}
 
-	file, err := os.Open(cfg.CheckPointFilePath)
+	file, err := store.OpenLocalFile(cfg.CheckPointFilePath, os.O_RDONLY, 0, cfg.AllowedDirs)
 	if err != nil {
 		// Allow the file to not exist.
 		if os.IsNotExist(err) {

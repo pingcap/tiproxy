@@ -269,7 +269,7 @@ func TestProgress(t *testing.T) {
 	storage, err := store.NewStorage(dir)
 	require.NoError(t, err)
 	defer storage.Close()
-	require.NoError(t, meta.Write(storage))
+	require.NoError(t, meta.Write(storage, nil))
 	loader := newMockNormalLoader()
 	now := time.Now()
 	defer loader.Close()
@@ -323,7 +323,7 @@ func TestPendingCmds(t *testing.T) {
 	storage, err := store.NewStorage(dir)
 	require.NoError(t, err)
 	defer storage.Close()
-	require.NoError(t, meta.Write(storage))
+	require.NoError(t, meta.Write(storage, nil))
 	loader := newMockNormalLoader()
 	defer loader.Close()
 
@@ -381,7 +381,7 @@ func TestLoadEncryptionKey(t *testing.T) {
 	key := make([]byte, 32)
 	require.NoError(t, os.WriteFile(keyFile, key, 0600))
 	require.NoError(t, meta.Sign(key))
-	require.NoError(t, meta.Write(storage))
+	require.NoError(t, meta.Write(storage, nil))
 	now := time.Now()
 
 	tests := []struct {
@@ -447,7 +447,7 @@ func TestLoadPreviousEncryptionKey(t *testing.T) {
 
 	meta := store.NewMeta(10*time.Second, 20, 0, store.EncryptAes)
 	require.NoError(t, meta.Sign(oldKey))
-	require.NoError(t, meta.Write(storage))
+	require.NoError(t, meta.Write(storage, nil))
 
 	r := NewReplay(zap.NewNop(), id.NewIDManager())
 	r.cfg = ReplayConfig{KeyFile: newKeyFile, PreviousKeyFiles: []string{oldKeyFile}}
@@ -478,7 +478,7 @@ func TestPlaintextMetaFileList(t *testing.T) {
 	require.NoError(t, os.WriteFile(keyFile, key, 0600))
 	meta := store.NewMeta(time.Second, 1, 0, "")
 	require.NoError(t, meta.Sign(key))
-	require.NoError(t, meta.Write(storage))
+	require.NoError(t, meta.Write(storage, nil))
 	// The signed list is empty, so the extra file is skipped while reading.
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "traffic-2026-12-16T12-00-00.log"), []byte("extra"), 0600))
 	r := NewReplay(zap.NewNop(), id.NewIDManager())
@@ -508,7 +508,7 @@ func TestRejectUnauthenticatedMeta(t *testing.T) {
 	defer storage.Close()
 
 	unsigned := store.NewMeta(time.Second, 1, 0, "")
-	require.NoError(t, unsigned.Write(storage))
+	require.NoError(t, unsigned.Write(storage, nil))
 	cfg := ReplayConfig{
 		Input:           dir,
 		Username:        "u1",
@@ -523,26 +523,26 @@ func TestRejectUnauthenticatedMeta(t *testing.T) {
 	require.ErrorContains(t, err, "no authentication tag")
 
 	unsigned.EncryptMethod = "unknown"
-	require.NoError(t, unsigned.Write(storage))
+	require.NoError(t, unsigned.Write(storage, nil))
 	err = replay.Start(cfg, nil, nil, &backend.BCConfig{})
 	require.ErrorContains(t, err, "unsupported encrypt method")
 
 	signed := store.NewMeta(time.Second, 1, 0, store.EncryptAesGCM)
 	require.NoError(t, signed.Sign(key))
 	signed.EncryptMethod = ""
-	require.NoError(t, signed.Write(storage))
+	require.NoError(t, signed.Write(storage, nil))
 	err = replay.Start(cfg, nil, nil, &backend.BCConfig{})
 	require.ErrorContains(t, err, "authentication failed")
 
 	// A key is configured, so an unsigned meta is rejected. There is no plaintext override.
 	plain := store.NewMeta(time.Second, 1, 0, "")
-	require.NoError(t, plain.Write(storage))
+	require.NoError(t, plain.Write(storage, nil))
 	err = replay.Start(cfg, nil, nil, &backend.BCConfig{})
 	require.ErrorContains(t, err, "no authentication tag")
 
 	encrypted := store.NewMeta(time.Second, 1, 0, store.EncryptAesGCM)
 	require.NoError(t, encrypted.Sign(key))
-	require.NoError(t, encrypted.Write(storage))
+	require.NoError(t, encrypted.Write(storage, nil))
 	// Each replay owns its reader; a buffered decoder may still be exiting.
 	cfg.readers = []cmd.LineReader{newMockNormalLoader()}
 	replay = NewReplay(zap.NewNop(), id.NewIDManager())
@@ -575,7 +575,7 @@ func writeNativeCapture(t *testing.T, dir, method string, key []byte, queries ..
 	meta := store.NewMeta(time.Second, uint64(len(queries)), 0, method)
 	meta.Files = writer.(interface{ WrittenFiles() []store.FileInfo }).WrittenFiles()
 	require.NoError(t, meta.Sign(key))
-	require.NoError(t, meta.Write(storage))
+	require.NoError(t, meta.Write(storage, nil))
 	return meta
 }
 
@@ -640,7 +640,7 @@ func TestDynamicInputAuthenticatesEachCapture(t *testing.T) {
 				storage, err := store.NewStorage(plainDir)
 				require.NoError(t, err)
 				meta.Cmds++
-				require.NoError(t, meta.Write(storage))
+				require.NoError(t, meta.Write(storage, nil))
 				storage.Close()
 			}
 			r := NewReplay(zap.NewNop(), id.NewIDManager())
@@ -695,7 +695,7 @@ func TestDynamicInputWaitsForMeta(t *testing.T) {
 			}, 50*time.Millisecond, time.Millisecond)
 			storage, err := store.NewStorage(dir)
 			require.NoError(t, err)
-			require.NoError(t, meta.Write(storage))
+			require.NoError(t, meta.Write(storage, nil))
 			storage.Close()
 			require.Eventually(t, func() bool {
 				_, _, _, _, done, _ := r.Progress()
@@ -755,7 +755,7 @@ func TestDynamicInputClosesReaders(t *testing.T) {
 			require.NoError(t, meta.Sign(key))
 			storage, err := store.NewStorage(dir)
 			require.NoError(t, err)
-			require.NoError(t, meta.Write(storage))
+			require.NoError(t, meta.Write(storage, nil))
 			storage.Close()
 			if setupFailure {
 				dirB := filepath.Join(parent, "capture-b")
@@ -1037,6 +1037,16 @@ func TestLoadFromCheckpoint(t *testing.T) {
 			}
 		})
 	}
+
+	allowed := t.TempDir()
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "checkpoint.json")
+	require.NoError(t, os.WriteFile(outsideFile, []byte(`{"cur_cmd_ts":1640995200000000000}`), 0644))
+	link := filepath.Join(allowed, "checkpoint.json")
+	require.NoError(t, os.Symlink(outsideFile, link))
+	cfg := &ReplayConfig{Format: cmd.FormatAuditLogPlugin, CheckPointFilePath: link, AllowedDirs: []string{allowed}}
+	require.Error(t, cfg.LoadFromCheckpoint())
+	require.True(t, cfg.CommandStartTime.IsZero())
 }
 
 func TestSaveCurrentStateLoop(t *testing.T) {

@@ -20,6 +20,8 @@ type WriterCfg struct {
 	EncryptionKey    []byte
 	FileSize         int
 	Compress         bool
+	// AllowedDirs is the traffic-path allowlist used when writing local files.
+	AllowedDirs []string
 }
 
 // NewWriter just wraps the rotate writer. It doesn't use a buffer because Capture writes data in a big batch.

@@ -4,17 +4,22 @@
 package store
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/objectio"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tiproxy/lib/util/errors"
 )
+
+const localFilePerm os.FileMode = 0o644
 
 // openTrafficFile opens one traffic object. Local files are opened through a
 // directory handle so a child symlink cannot escape the job directory.
@@ -94,12 +99,17 @@ func localStorageBase(storage storeapi.Storage) (string, bool) {
 }
 
 func openJobRoot(base string, allowedDirs []string) (*os.Root, error) {
-	if len(allowedDirs) == 0 {
+	// A nil list is the one-shot CLI path. A non-nil empty list is a service
+	// snapshot that allows no local traffic directory.
+	if allowedDirs == nil {
 		root, err := os.OpenRoot(base)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
 		return root, nil
+	}
+	if len(allowedDirs) == 0 {
+		return nil, errors.New("traffic path must be an absolute path under traffic-replay.allowed-dirs")
 	}
 	allowedRoot, jobRel, err := openAllowedRoot(base, allowedDirs)
 	if err != nil {
@@ -113,6 +123,10 @@ func openJobRoot(base string, allowedDirs []string) (*os.Root, error) {
 	return root, nil
 }
 
+// openAllowedRoot opens the matching allowlist directory and returns the job
+// path relative to that directory. Allowed directories and their ancestors must
+// not be writable by untrusted users: OpenRoot still resolves the allowlist
+// pathname, so replacing an ancestor can retarget the handle.
 func openAllowedRoot(jobPath string, allowedDirs []string) (*os.Root, string, error) {
 	jobReal, err := realPath(jobPath)
 	if err != nil {
@@ -148,6 +162,94 @@ func openAllowedRoot(jobPath string, allowedDirs []string) (*os.Root, string, er
 		return nil, "", errors.WithStack(err)
 	}
 	return root, bestRel, nil
+}
+
+func createTrafficFile(ctx context.Context, storage storeapi.Storage, name string, option *storeapi.WriterOption, allowedDirs []string) (objectio.Writer, error) {
+	base, ok := localStorageBase(storage)
+	if !ok {
+		return storage.Create(ctx, name, option)
+	}
+	root, err := openJobRoot(base, allowedDirs)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if err := mkdirParent(root, name); err != nil {
+		return nil, err
+	}
+	f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	buf := bufio.NewWriter(f)
+	if option != nil && option.PartSize > 0 {
+		buf = bufio.NewWriterSize(f, int(option.PartSize))
+	}
+	return &containedFileWriter{file: f, buf: buf}, nil
+}
+
+func writeTrafficFile(ctx context.Context, storage storeapi.Storage, name string, data []byte, allowedDirs []string) error {
+	base, ok := localStorageBase(storage)
+	if !ok {
+		return storage.WriteFile(ctx, name, data)
+	}
+	root, err := openJobRoot(base, allowedDirs)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	tmp := name + ".tmp." + uuid.NewString()
+	if err := root.WriteFile(tmp, data, localFilePerm); err != nil {
+		if mkErr := mkdirParent(root, name); mkErr != nil {
+			return mkErr
+		}
+		if err = root.WriteFile(tmp, data, localFilePerm); err != nil {
+			return errors.WithStack(err)
+		}
+	}
+	if err := root.Rename(tmp, name); err != nil {
+		_ = root.Remove(tmp)
+		return errors.WithStack(err)
+	}
+	return nil
+}
+
+func deleteTrafficFile(ctx context.Context, storage storeapi.Storage, name string, allowedDirs []string) error {
+	base, ok := localStorageBase(storage)
+	if !ok {
+		return storage.DeleteFile(ctx, name)
+	}
+	root, err := openJobRoot(base, allowedDirs)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(name); err != nil {
+		return errors.WithStack(err)
+	}
+	return nil
+}
+
+// OpenLocalFile opens one local file. A nil allowlist uses the path directly.
+// A non-nil allowlist opens the parent through the allowed directory handle.
+func OpenLocalFile(path string, flag int, perm os.FileMode, allowedDirs []string) (*os.File, error) {
+	if allowedDirs == nil {
+		return os.OpenFile(path, flag, perm)
+	}
+	root, err := openJobRoot(filepath.Dir(path), allowedDirs)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.OpenFile(filepath.Base(path), flag, perm)
+}
+
+func mkdirParent(root *os.Root, name string) error {
+	dir := path.Dir(filepath.ToSlash(name))
+	if dir == "." || dir == "" {
+		return nil
+	}
+	return errors.WithStack(root.MkdirAll(dir, 0o750))
 }
 
 func realPath(p string) (string, error) {
@@ -197,4 +299,21 @@ func (f *containedFile) GetFileSize() (int64, error) {
 		return 0, errors.WithStack(err)
 	}
 	return stat.Size(), nil
+}
+
+type containedFileWriter struct {
+	file *os.File
+	buf  *bufio.Writer
+}
+
+func (w *containedFileWriter) Write(_ context.Context, p []byte) (int, error) {
+	return w.buf.Write(p)
+}
+
+func (w *containedFileWriter) Close(_ context.Context) error {
+	if err := w.buf.Flush(); err != nil {
+		_ = w.file.Close()
+		return errors.WithStack(err)
+	}
+	return errors.WithStack(w.file.Close())
 }

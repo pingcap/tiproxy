@@ -81,3 +81,52 @@ func TestOpenTrafficFileAllowlistReplacement(t *testing.T) {
 	_, err = readTrafficFile(context.Background(), st, "traffic.log", []string{allowed})
 	require.Error(t, err)
 }
+
+func TestOpenTrafficFileRejectsEmptyServiceAllowlist(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "traffic.log"), []byte("inside"), 0o644))
+	st, err := NewStorage(dir)
+	require.NoError(t, err)
+	defer st.Close()
+
+	_, err = readTrafficFile(context.Background(), st, "traffic.log", []string{})
+	require.Error(t, err)
+}
+
+func TestCreateTrafficFileRejectsEscapingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret.log"), []byte("outside"), 0o644))
+	require.NoError(t, os.Symlink(filepath.Join(outside, "secret.log"), filepath.Join(dir, "traffic.log")))
+
+	st, err := NewStorage(dir)
+	require.NoError(t, err)
+	defer st.Close()
+
+	_, err = createTrafficFile(context.Background(), st, "traffic.log", &storeapi.WriterOption{}, nil)
+	require.Error(t, err)
+	data, err := os.ReadFile(filepath.Join(outside, "secret.log"))
+	require.NoError(t, err)
+	require.Equal(t, "outside", string(data))
+
+	require.NoError(t, os.Remove(filepath.Join(dir, "traffic.log")))
+	require.NoError(t, os.Symlink(filepath.Join(outside, "secret.log"), filepath.Join(dir, "meta")))
+	_ = writeTrafficFile(context.Background(), st, "meta", []byte("inside"), nil)
+	data, err = os.ReadFile(filepath.Join(outside, "secret.log"))
+	require.NoError(t, err)
+	require.Equal(t, "outside", string(data))
+}
+
+func TestOpenLocalFileRejectsEscapingSymlink(t *testing.T) {
+	allowed := t.TempDir()
+	outside := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret.log"), []byte("outside"), 0o644))
+	link := filepath.Join(allowed, "checkpoint.json")
+	require.NoError(t, os.Symlink(filepath.Join(outside, "secret.log"), link))
+
+	_, err := OpenLocalFile(link, os.O_RDONLY, 0, []string{allowed})
+	require.Error(t, err)
+	data, err := os.ReadFile(filepath.Join(outside, "secret.log"))
+	require.NoError(t, err)
+	require.Equal(t, "outside", string(data))
+}

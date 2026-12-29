@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tiproxy/pkg/util/waitgroup"
 	"github.com/siddontang/go/hack"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 const (
@@ -717,7 +718,7 @@ func (r *replay) loadTrafficMeta() error {
 func (r *replay) readTrafficMeta(storage storeapi.Storage) (store.Meta, store.ReaderCfg, error) {
 	var meta store.Meta
 	var cfg store.ReaderCfg
-	m, exists, err := store.ReadMetaIfExistsInDirs(storage, r.cfg.AllowedDirs)
+	m, exists, err := store.ReadMetaIfExists(storage, r.cfg.AllowedDirs)
 	if err != nil {
 		return meta, cfg, errors.Wrapf(err, "read traffic meta failed")
 	}
@@ -800,7 +801,7 @@ func (r *replay) saveCheckpointLoop(ctx context.Context) {
 	ticker := time.NewTicker(checkpointSaveInterval)
 	defer ticker.Stop()
 
-	file, err := os.OpenFile(r.cfg.CheckPointFilePath, os.O_WRONLY|os.O_CREATE, 0644)
+	file, err := store.OpenLocalFile(r.cfg.CheckPointFilePath, os.O_WRONLY|os.O_CREATE, 0644, r.cfg.AllowedDirs)
 	if err != nil {
 		r.lg.Error("open checkpoint file failed", zap.Error(err))
 		return
@@ -852,22 +853,9 @@ func (r *replay) fetchCurrentCheckpoint() replayCheckpoint {
 }
 
 func (r *replay) recordExecInfoLoop() {
-	var lg *zap.Logger
-	if len(r.cfg.OutputPath) > 0 {
-		var err error
-		lg, _, _, err = logger.BuildLogger(&config.Log{
-			Encoder: "json",
-			Simple:  true,
-			LogOnline: config.LogOnline{
-				LogFile: config.LogFile{
-					Filename: r.cfg.OutputPath,
-					MaxSize:  100,
-				},
-			},
-		})
-		if err != nil {
-			r.lg.Error("build logger failed", zap.Error(err))
-		}
+	lg, closer, _ := r.openExecInfoLogger()
+	if closer != nil {
+		defer closer.Close()
 	}
 
 	// Iterate until the channel is closed, even if the context has been canceled.
@@ -891,6 +879,40 @@ func (r *replay) recordExecInfoLoop() {
 			zap.String("cost", strconv.FormatFloat(float64(info.CostTime)/1000000.0, 'f', 3, 64)),
 			zap.String("ex_time", info.StartTime.Format(outputTimeFormat)))
 	}
+}
+
+func (r *replay) openExecInfoLogger() (*zap.Logger, io.Closer, error) {
+	if len(r.cfg.OutputPath) == 0 {
+		return nil, nil, nil
+	}
+	if r.cfg.AllowedDirs == nil {
+		lg, _, _, err := logger.BuildLogger(&config.Log{
+			Encoder: "json",
+			Simple:  true,
+			LogOnline: config.LogOnline{
+				LogFile: config.LogFile{
+					Filename: r.cfg.OutputPath,
+					MaxSize:  100,
+				},
+			},
+		})
+		if err != nil {
+			r.lg.Error("build logger failed", zap.Error(err))
+		}
+		return lg, nil, err
+	}
+	file, err := store.OpenLocalFile(r.cfg.OutputPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644, r.cfg.AllowedDirs)
+	if err != nil {
+		r.lg.Error("open replay output failed", zap.Error(err))
+		return nil, nil, err
+	}
+	encfg := zap.NewProductionEncoderConfig()
+	encfg.LevelKey = ""
+	encfg.CallerKey = ""
+	encfg.TimeKey = ""
+	encfg.MessageKey = ""
+	lg := zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(encfg), zapcore.AddSync(file), zap.InfoLevel))
+	return lg, file, nil
 }
 
 // stop is called when replaying commands fails or finishes, so no connection should be running.

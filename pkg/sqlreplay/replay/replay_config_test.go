@@ -30,13 +30,14 @@ func TestNormalizeAddr(t *testing.T) {
 	for _, addr := range []string{
 		"127.0.0.1:4000", " 127.0.0.1:4000 ", "[::1]:4000", "[fe80::1%en0]:4000",
 		"localhost:1", "tidb-0.example.com:4000", "TiDB.example.com.:65535",
+		"127.0.0.1:http", "[::1]:mysql", "localhost:http",
 	} {
 		got, err := NormalizeAddr(addr)
 		require.NoError(t, err, addr)
 		require.Equal(t, strings.TrimSpace(addr), got)
 	}
 	for _, addr := range []string{
-		"", " ", "127.0.0.1", "127.0.0.1:", ":4000", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:http",
+		"", " ", "127.0.0.1", "127.0.0.1:", ":4000", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:not-a-real-service-xyz",
 		"foo bar:4000", "http://127.0.0.1:4000", "db/test:4000", "[invalid:ipv6]:4000", "a\nb:4000",
 		"db..example:4000", "-db:4000", "256.0.0.1:4000", "[db]:4000", "db:+4000", "[fe80::1%a/b]:4000",
 	} {

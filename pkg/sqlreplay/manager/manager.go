@@ -116,6 +116,20 @@ func (jm *jobManager) allowedDirs() []string {
 	return slices.Clone(current.TrafficReplay.AllowedDirs)
 }
 
+// jobAllowedDirs keeps an API snapshot when the caller already set one.
+// A nil list is filled from the current config. An empty CLI snapshot stays nil
+// so one-shot replay is not treated as a service allowlist.
+func (jm *jobManager) jobAllowedDirs(current []string) []string {
+	if current != nil {
+		return current
+	}
+	dirs := jm.allowedDirs()
+	if len(dirs) == 0 {
+		return nil
+	}
+	return dirs
+}
+
 func (jm *jobManager) StartCapture(cfg capture.CaptureConfig) error {
 	jm.mu.Lock()
 	defer jm.mu.Unlock()
@@ -124,6 +138,7 @@ func (jm *jobManager) StartCapture(cfg capture.CaptureConfig) error {
 	if running != nil {
 		return errors.Errorf("a job is running: %s", running.String())
 	}
+	cfg.AllowedDirs = jm.jobAllowedDirs(cfg.AllowedDirs)
 	newJob := &captureJob{
 		job: job{
 			// cfg.StartTime may act as the job ID in a TiProxy cluster.
@@ -165,7 +180,7 @@ func (jm *jobManager) StartReplay(cfg replay.ReplayConfig) error {
 	}
 
 	cfg.ConfigGetter = jm.cfgGetter
-	cfg.AllowedDirs = jm.allowedDirs()
+	cfg.AllowedDirs = jm.jobAllowedDirs(cfg.AllowedDirs)
 	newJob := &replayJob{
 		job: job{
 			// cfg.StartTime may act as the job ID in a TiProxy cluster.

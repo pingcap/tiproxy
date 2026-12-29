@@ -66,7 +66,7 @@ func TestTraffic(t *testing.T) {
 		require.Equal(t, "capture", mgr.curJob)
 		startTime := mgr.captureCfg.StartTime
 		require.False(t, startTime.IsZero())
-		require.Equal(t, capture.CaptureConfig{Duration: time.Hour, Output: captureDir, Compress: true, StartTime: startTime}, mgr.captureCfg)
+		require.Equal(t, capture.CaptureConfig{Duration: time.Hour, Output: captureDir, Compress: true, StartTime: startTime, AllowedDirs: []string{captureRoot, replayRoot}}, mgr.captureCfg)
 	})
 	// cancel succeeds
 	doHTTP(t, http.MethodPost, "/api/traffic/cancel", httpOpts{}, func(t *testing.T, r *http.Response) {
@@ -88,7 +88,7 @@ func TestTraffic(t *testing.T) {
 		require.Equal(t, "capture started", string(all))
 		require.Equal(t, "capture", mgr.curJob)
 		require.Equal(t, capture.CaptureConfig{Duration: time.Hour, Output: captureDir, EncryptionMethod: "aes256-ctr", Compress: false,
-			StartTime: mgr.captureCfg.StartTime}, mgr.captureCfg)
+			StartTime: mgr.captureCfg.StartTime, AllowedDirs: []string{captureRoot, replayRoot}}, mgr.captureCfg)
 	})
 	// job is running error
 	doHTTP(t, http.MethodPost, "/api/traffic/replay", httpOpts{
@@ -123,7 +123,7 @@ func TestTraffic(t *testing.T) {
 		require.Equal(t, "replay", mgr.curJob)
 		startTime := mgr.replayCfg.StartTime
 		require.False(t, startTime.IsZero())
-		require.Equal(t, replay.ReplayConfig{Input: replayDir, Username: "u1", Password: "p1", Speed: 2.0, StartTime: startTime, PSCloseStrategy: cmd.PSCloseStrategyDirected, UserAllowlist: []string{"root", "app"}}, mgr.replayCfg)
+		require.Equal(t, replay.ReplayConfig{Input: replayDir, Username: "u1", Password: "p1", Speed: 2.0, StartTime: startTime, PSCloseStrategy: cmd.PSCloseStrategyDirected, UserAllowlist: []string{"root", "app"}, AllowedDirs: []string{captureRoot, replayRoot}}, mgr.replayCfg)
 	})
 	// show succeeds
 	doHTTP(t, http.MethodGet, "/api/traffic/show", httpOpts{}, func(t *testing.T, r *http.Response) {
@@ -195,6 +195,7 @@ func TestTrafficPathRejected(t *testing.T) {
 			DryRun:             true,
 			PSCloseStrategy:    cmd.PSCloseStrategyDirected,
 			StartTime:          mgr.replayCfg.StartTime,
+			AllowedDirs:        []string{root, other},
 		}, mgr.replayCfg)
 	})
 }
