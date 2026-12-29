@@ -202,6 +202,7 @@ func (cfg *Config) Clone() *Config {
 	newCfg.Proxy.BackendClusters = slices.Clone(cfg.Proxy.BackendClusters)
 	newCfg.Proxy.FailBackendList = slices.Clone(cfg.Proxy.FailBackendList)
 	newCfg.TrafficReplay.AllowedDirs = slices.Clone(cfg.TrafficReplay.AllowedDirs)
+	newCfg.Security.EncryptionPreviousKeyPaths = slices.Clone(cfg.Security.EncryptionPreviousKeyPaths)
 	for i := range newCfg.Proxy.BackendClusters {
 		newCfg.Proxy.BackendClusters[i].NSServers = slices.Clone(newCfg.Proxy.BackendClusters[i].NSServers)
 	}

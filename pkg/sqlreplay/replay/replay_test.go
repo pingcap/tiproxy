@@ -426,6 +426,48 @@ func TestLoadEncryptionKey(t *testing.T) {
 	}
 }
 
+func TestLoadPreviousEncryptionKey(t *testing.T) {
+	dir := t.TempDir()
+	storage, err := store.NewStorage(dir)
+	require.NoError(t, err)
+	defer storage.Close()
+
+	oldKey := make([]byte, 32)
+	for i := range oldKey {
+		oldKey[i] = byte(i + 1)
+	}
+	newKey := make([]byte, 32)
+	for i := range newKey {
+		newKey[i] = byte(32 - i)
+	}
+	oldKeyFile := filepath.Join(dir, "old.key")
+	newKeyFile := filepath.Join(dir, "new.key")
+	require.NoError(t, os.WriteFile(oldKeyFile, oldKey, 0o600))
+	require.NoError(t, os.WriteFile(newKeyFile, newKey, 0o600))
+
+	meta := store.NewMeta(10*time.Second, 20, 0, store.EncryptAes)
+	require.NoError(t, meta.Sign(oldKey))
+	require.NoError(t, meta.Write(storage))
+
+	r := NewReplay(zap.NewNop(), id.NewIDManager())
+	r.cfg = ReplayConfig{KeyFile: newKeyFile, PreviousKeyFiles: []string{oldKeyFile}}
+	r.storages = []storeapi.Storage{storage}
+	require.NoError(t, r.loadTrafficMeta())
+	require.Equal(t, oldKey, r.cfg.encryptionKey)
+
+	// A long-running watcher must stop accepting a retired key for new directories.
+	cfg := config.NewConfig()
+	cfg.Security.EncryptionKeyPath = newKeyFile
+	r.cfg.DynamicInput = true
+	r.cfg.ConfigGetter = &replayConfigGetter{cfg: cfg}
+	_, _, err = r.readTrafficMeta(storage)
+	require.ErrorContains(t, err, "authentication failed")
+	cfg.Security.EncryptionPreviousKeyPaths = []string{oldKeyFile}
+	_, reader, err := r.readTrafficMeta(storage)
+	require.NoError(t, err)
+	require.Equal(t, oldKey, reader.EncryptionKey)
+}
+
 func TestPlaintextMetaFileList(t *testing.T) {
 	dir := t.TempDir()
 	storage, err := store.NewStorage(dir)

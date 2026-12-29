@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/pingcap/tiproxy/lib/util/errors"
+	"github.com/pingcap/tiproxy/lib/util/security"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
@@ -61,7 +62,8 @@ func GetTrafficReplayCmd(ctx *Context) *cobra.Command {
 	input := replayCmd.PersistentFlags().String("input", "", "absolute traffic file directory under traffic-replay.allowed-dirs")
 	speed := replayCmd.PersistentFlags().Float64("speed", 1, "replay speed")
 	username := replayCmd.PersistentFlags().String("username", "", "the username to connect to TiDB for replay")
-	password := replayCmd.PersistentFlags().String("password", "", "the password to connect to TiDB for replay")
+	password := replayCmd.PersistentFlags().String("password", "", "the password to connect to TiDB for replay; visible to other local processes")
+	passwordFile := replayCmd.PersistentFlags().String("password-file", "", "file containing the password to connect to TiDB for replay")
 	readonly := replayCmd.PersistentFlags().Bool("read-only", false, "only replay read-only queries, default is false")
 	format := replayCmd.PersistentFlags().String("format", "", "the format of traffic files")
 	cmdStartTime := replayCmd.PersistentFlags().String("command-start-time", "", "the start time to replay the traffic, format is RFC3339 or RFC3339Nano. The command before this start time will be ignored.")
@@ -73,14 +75,15 @@ func GetTrafficReplayCmd(ctx *Context) *cobra.Command {
 		if len(username) == 0 {
 			return errors.New("username is required")
 		}
-		password := *password
-		if !cmd.Flags().Changed("password") {
-			fmt.Printf("Input password for user %s: ", username)
-			bytePassword, err := term.ReadPassword(int(syscall.Stdin))
-			if err != nil {
-				return err
+		password, err := resolveReplayPassword(cmd, username, *password, *passwordFile)
+		if err != nil {
+			return err
+		}
+		if password != "" && !ctx.SSL {
+			if !ctx.AllowPlaintext {
+				return errors.New("refusing to send the replay password over HTTP; enable TLS with --ca or pass --allow-plaintext")
 			}
-			password = string(bytePassword)
+			fmt.Fprintln(cmd.ErrOrStderr(), "warning: sending the replay password over plaintext HTTP")
 		}
 		reader := GetFormReader(map[string]string{
 			"input":        *input,
@@ -103,6 +106,27 @@ func GetTrafficReplayCmd(ctx *Context) *cobra.Command {
 		return nil
 	}
 	return replayCmd
+}
+
+func resolveReplayPassword(cmd *cobra.Command, username, password, passwordFile string) (string, error) {
+	passwordSet := cmd.Flags().Changed("password")
+	fileSet := cmd.Flags().Changed("password-file")
+	if passwordSet && fileSet {
+		return "", errors.New("use only one of --password and --password-file")
+	}
+	if fileSet {
+		return security.ReadOwnerOnlyString(passwordFile)
+	}
+	if passwordSet {
+		fmt.Fprintln(cmd.ErrOrStderr(), "warning: --password is visible to other local processes; prefer --password-file or the interactive prompt")
+		return password, nil
+	}
+	fmt.Printf("Input password for user %s: ", username)
+	bytePassword, err := term.ReadPassword(int(syscall.Stdin))
+	if err != nil {
+		return "", err
+	}
+	return string(bytePassword), nil
 }
 
 func GetTrafficCancelCmd(ctx *Context) *cobra.Command {

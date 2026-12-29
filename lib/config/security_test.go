@@ -11,6 +11,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPreviousKeysRequireCurrentKey(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Security.EncryptionPreviousKeyPaths = []string{"old.key"}
+	require.ErrorIs(t, cfg.Check(), ErrInvalidConfigValue)
+	cfg.Security.EncryptionKeyPath = "current.key"
+	require.NoError(t, cfg.Check())
+}
+
 func TestRedactInfoLogDefault(t *testing.T) {
 	require.Equal(t, RedactInfoLogOn, NewConfig().Security.RedactInfoLog)
 }

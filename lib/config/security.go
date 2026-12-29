@@ -79,6 +79,9 @@ func (s *Security) Check() error {
 			return errors.Wrapf(err, "invalid %s", field.name)
 		}
 	}
+	if len(s.EncryptionPreviousKeyPaths) > 0 && s.EncryptionKeyPath == "" {
+		return errors.Wrapf(ErrInvalidConfigValue, "security.encryption-previous-key-paths requires security.encryption-key-path")
+	}
 	return nil
 }
 
@@ -121,11 +124,12 @@ func canonicalMinTLSVersion(ver string) string {
 }
 
 type Security struct {
-	ServerSQLTLS      TLSConfig         `yaml:"server-tls,omitempty" toml:"server-tls,omitempty" json:"server-tls,omitempty"`
-	ServerHTTPTLS     TLSConfig         `yaml:"server-http-tls,omitempty" toml:"server-http-tls,omitempty" json:"server-http-tls,omitempty"`
-	ClusterTLS        TLSConfig         `yaml:"cluster-tls,omitempty" toml:"cluster-tls,omitempty" json:"cluster-tls,omitempty"`
-	SQLTLS            TLSConfig         `yaml:"sql-tls,omitempty" toml:"sql-tls,omitempty" json:"sql-tls,omitempty"`
-	EncryptionKeyPath string            `yaml:"encryption-key-path,omitempty" toml:"encryption-key-path,omitempty" json:"encryption-key-path,omitempty" reloadable:"true"`
-	RequireBackendTLS bool              `yaml:"require-backend-tls,omitempty" toml:"require-backend-tls,omitempty" json:"require-backend-tls,omitempty" reloadable:"true"`
-	RedactInfoLog     RedactInfoLogType `yaml:"redact-info-log" toml:"redact-info-log" json:"redact-info-log" reloadable:"true"`
+	ServerSQLTLS               TLSConfig         `yaml:"server-tls,omitempty" toml:"server-tls,omitempty" json:"server-tls,omitempty"`
+	ServerHTTPTLS              TLSConfig         `yaml:"server-http-tls,omitempty" toml:"server-http-tls,omitempty" json:"server-http-tls,omitempty"`
+	ClusterTLS                 TLSConfig         `yaml:"cluster-tls,omitempty" toml:"cluster-tls,omitempty" json:"cluster-tls,omitempty"`
+	SQLTLS                     TLSConfig         `yaml:"sql-tls,omitempty" toml:"sql-tls,omitempty" json:"sql-tls,omitempty"`
+	EncryptionKeyPath          string            `yaml:"encryption-key-path,omitempty" toml:"encryption-key-path,omitempty" json:"encryption-key-path,omitempty" reloadable:"true"`
+	EncryptionPreviousKeyPaths []string          `yaml:"encryption-previous-key-paths,omitempty" toml:"encryption-previous-key-paths,omitempty" json:"encryption-previous-key-paths,omitempty" reloadable:"true"`
+	RequireBackendTLS          bool              `yaml:"require-backend-tls,omitempty" toml:"require-backend-tls,omitempty" json:"require-backend-tls,omitempty" reloadable:"true"`
+	RedactInfoLog              RedactInfoLogType `yaml:"redact-info-log" toml:"redact-info-log" json:"redact-info-log" reloadable:"true"`
 }

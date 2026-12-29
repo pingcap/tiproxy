@@ -91,6 +91,8 @@ The traffic files contain sensitive data, so TiProxy may encrypt them with AES-2
 
 When `security.encryption-key-path` is configured, replay also requires authenticated metadata for plaintext captures. Existing unsigned plaintext captures must be recaptured or replayed in a separate environment without an encryption key configured. A keyed replay server does not fall back to unsigned metadata.
 
+The key file must be a regular file owned by the TiProxy user and readable only by that user, and its directory must not be writable by group or others. On Windows, TiProxy checks that the path is a regular file; it does not enforce owner-only ACLs. Replay tries `security.encryption-key-path` and then `security.encryption-previous-key-paths` until the meta HMAC verifies. To rotate the key, keep the current key file unchanged, write the replacement to a different file, set `encryption-key-path` to that new file, add the unchanged old path to `encryption-previous-key-paths`, and reload the configuration. New captures use the new key; existing captures stay readable until the previous path is removed. To drop the last previous key, set `encryption-previous-key-paths = []` and reload. Omitting the setting leaves the previous list in place. If a key is compromised, rotate it, then stop or wait for running captures before inventorying and retiring files signed with the leaked key. A capture that is already running keeps the key loaded at start and may still sign its final metadata with that key after a reload. After those captures finish, recapture or retire the files, then drop the previous path. Replacing TLS certificate and private-key files rotates the certificate TiProxy presents; peers reject a leaked certificate only after revocation is enforced by those peers or the trust store is changed. Replace static cloud metering credentials and restart TiProxy. Credentials from a default chain or workload identity can refresh through the SDK.
+
 To fully simulate the real workload, users may capture the traffic of days, so TiProxy also needs to compress data or store data on object storage systems.
 
 ### Traffic Replay
@@ -220,10 +222,15 @@ The argument `show` shows:
 We also support TiProxy Control to be compatible with lower versions. The TiProxy Control commands:
 
 ```shell
-tiproxyctl --curls 127.0.0.1:3080 traffic capture --output="/tmp/traffic" --duration=1h encryption=true
-tiproxyctl --curls 127.0.0.1:3080 traffic replay --speed=1.0 --username="u1" --password="123456" --input="/tmp/traffic" --encryption=true
-tiproxyctl --curls 127.0.0.1:3080 traffic cancel
-tiproxyctl --curls 127.0.0.1:3080 traffic show
+# /tmp/traffic must be listed in traffic-replay.allowed-dirs.
+tiproxyctl --ca=ca.pem --host=127.0.0.1 --port=3080 traffic capture --output="/tmp/traffic" --duration=1h --encryption-method=aes256-gcm
+# The password file must be mode 0600 inside a 0700 directory owned by the CLI user.
+# A nonempty replay password requires TLS unless --allow-plaintext is set.
+# --allow-plaintext lets tiproxyctl send the password over HTTP and prints a warning.
+# The server still rejects a password-bearing plaintext request from a non-loopback client.
+tiproxyctl --ca=ca.pem --host=127.0.0.1 --port=3080 traffic replay --speed=1.0 --username="u1" --password-file="$HOME/.tiproxy/replay.password" --input="/tmp/traffic"
+tiproxyctl --ca=ca.pem --host=127.0.0.1 --port=3080 traffic cancel
+tiproxyctl --ca=ca.pem --host=127.0.0.1 --port=3080 traffic show
 ```
 
 The SQL statements:

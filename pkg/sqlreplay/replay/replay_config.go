@@ -27,6 +27,9 @@ type ReplayConfig struct {
 	// KeyFile authenticates meta. The encryption method is taken from that meta.
 	// Replay has no method override and does not read the previous AES-256-CTR files.
 	KeyFile string
+	// PreviousKeyFiles are older operator keys kept so captures signed before a
+	// rotation can still be authenticated and decrypted.
+	PreviousKeyFiles []string
 	// It's specified when executing with the statement `TRAFFIC REPLAY` so that all TiProxy instances
 	// use the same start time and the time acts as the job ID.
 	StartTime     time.Time

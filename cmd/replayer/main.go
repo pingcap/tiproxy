@@ -43,7 +43,8 @@ func main() {
 	input := rootCmd.PersistentFlags().String("input", "", "directory for traffic files")
 	speed := rootCmd.PersistentFlags().Float64("speed", 1, "replay speed")
 	username := rootCmd.PersistentFlags().String("username", "root", "the username to connect to TiDB for replay")
-	password := rootCmd.PersistentFlags().String("password", "", "the password to connect to TiDB for replay")
+	password := rootCmd.PersistentFlags().String("password", "", "the password to connect to TiDB for replay; visible to other local processes")
+	passwordFile := rootCmd.PersistentFlags().String("password-file", "", "file containing the password to connect to TiDB for replay")
 	readonly := rootCmd.PersistentFlags().Bool("read-only", false, "only replay read-only queries, default is false")
 	format := rootCmd.PersistentFlags().String("format", "", "the format of traffic files")
 	logFile := rootCmd.PersistentFlags().String("log-file", "", "the output log file")
@@ -150,12 +151,17 @@ func main() {
 			// In this case, we didn't start any replay job. Just need to wait for the signal to exit.
 			<-closeCh
 		} else {
+			replayPassword, err := resolveReplayPassword(cmd, *password, *passwordFile)
+			if err != nil {
+				cancel()
+				return err
+			}
 			// start replay
 			replayCfg := replay.ReplayConfig{
 				Input:                  *input,
 				Speed:                  *speed,
 				Username:               *username,
-				Password:               *password,
+				Password:               replayPassword,
 				Format:                 replaycmd.TrafficFormat(*format),
 				ReadOnly:               *readonly,
 				StartTime:              *startTime,
