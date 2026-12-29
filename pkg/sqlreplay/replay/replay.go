@@ -603,6 +603,7 @@ func (r *replay) constructReaderForDir(inputStorage storeapi.Storage, dir string
 		FileNameFilterTime: filterTime,
 		WaitOnEOF:          r.cfg.WaitOnEOF,
 		FileList:           r.trafficFiles,
+		AllowedDirs:        r.cfg.AllowedDirs,
 	}
 	if r.cfg.DynamicInput && !r.cfg.Format.IsAuditLogFormat() {
 		// Each capture directory owns its meta. The watched parent has no
@@ -716,7 +717,7 @@ func (r *replay) loadTrafficMeta() error {
 func (r *replay) readTrafficMeta(storage storeapi.Storage) (store.Meta, store.ReaderCfg, error) {
 	var meta store.Meta
 	var cfg store.ReaderCfg
-	m, exists, err := store.ReadMetaIfExists(storage)
+	m, exists, err := store.ReadMetaIfExistsInDirs(storage, r.cfg.AllowedDirs)
 	if err != nil {
 		return meta, cfg, errors.Wrapf(err, "read traffic meta failed")
 	}

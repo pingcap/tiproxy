@@ -36,11 +36,14 @@ func TestStorage(t *testing.T) {
 	require.NoError(t, fileReader.Close())
 	st.Close()
 
-	// a file path is not a traffic directory
+	// write fails if the directory is a file
 	path := filepath.Join(dir, "test_file")
 	st, err = NewStorage(path)
+	require.NoError(t, err)
+	fileWriter, err = st.Create(context.Background(), "test", &storeapi.WriterOption{})
 	require.Error(t, err)
-	require.Nil(t, st)
+	require.Nil(t, fileWriter)
+	st.Close()
 
 	// if the file doesn't exist, create a one
 	path = filepath.Join(dir, "test_dir")

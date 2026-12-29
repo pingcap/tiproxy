@@ -6,6 +6,7 @@ package manager
 import (
 	"crypto/tls"
 	"encoding/json"
+	"slices"
 	"sync"
 	"time"
 
@@ -104,6 +105,17 @@ func (jm *jobManager) runningJob() Job {
 	return nil
 }
 
+func (jm *jobManager) allowedDirs() []string {
+	if jm.cfgGetter == nil {
+		return nil
+	}
+	current := jm.cfgGetter.GetConfig()
+	if current == nil {
+		return nil
+	}
+	return slices.Clone(current.TrafficReplay.AllowedDirs)
+}
+
 func (jm *jobManager) StartCapture(cfg capture.CaptureConfig) error {
 	jm.mu.Lock()
 	defer jm.mu.Unlock()
@@ -153,6 +165,7 @@ func (jm *jobManager) StartReplay(cfg replay.ReplayConfig) error {
 	}
 
 	cfg.ConfigGetter = jm.cfgGetter
+	cfg.AllowedDirs = jm.allowedDirs()
 	newJob := &replayJob{
 		job: job{
 			// cfg.StartTime may act as the job ID in a TiProxy cluster.

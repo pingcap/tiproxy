@@ -40,6 +40,8 @@ type ReaderCfg struct {
 	// A non-nil map, including an empty one, skips files that are not listed.
 	// Listed files whose size differs from the map fail the read.
 	FileList map[string]int64
+	// AllowedDirs is the traffic-path allowlist used when opening local files.
+	AllowedDirs []string
 }
 
 var _ cmd.LineReader = (*loader)(nil)

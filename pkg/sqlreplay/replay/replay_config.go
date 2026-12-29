@@ -75,6 +75,8 @@ type ReplayConfig struct {
 	UserAllowlist []string
 	// WaitOnEOF indicates whether the replayer waits for the next file when no more files.
 	WaitOnEOF bool
+	// AllowedDirs is the traffic-path allowlist snapshotted when the job starts.
+	AllowedDirs []string `json:"-"`
 	// ConfigGetter reads the current config while report rows and exec info logs are written.
 	ConfigGetter config.ConfigGetter `json:"-"`
 	// the following fields are for testing

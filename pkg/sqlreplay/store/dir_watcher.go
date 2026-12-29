@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/s3like"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tiproxy/lib/util/errors"
@@ -72,14 +73,12 @@ func (c *dirWatcher) WalkFiles(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-	default:
-		if _, ok := LocalStorageBase(c.storage); ok {
-			dirs, err = c.listFilesForLocal()
-			if err != nil {
-				return err
-			}
-			break
+	case *objstore.LocalStorage:
+		dirs, err = c.listFilesForLocal()
+		if err != nil {
+			return err
 		}
+	default:
 		return errors.New("unsupported storage type for dir watcher")
 	}
 
@@ -138,11 +137,8 @@ func (c *dirWatcher) listFilesForS3(ctx context.Context) ([]string, error) {
 
 func (c *dirWatcher) listFilesForLocal() ([]string, error) {
 	var dirs []string
-	base, ok := LocalStorageBase(c.storage)
-	if !ok {
-		return nil, errors.New("not local storage")
-	}
-	err := filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
+	s := c.storage.(*objstore.LocalStorage)
+	err := filepath.WalkDir(s.Base(), func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -155,7 +151,7 @@ func (c *dirWatcher) listFilesForLocal() ([]string, error) {
 		if !strings.HasPrefix(strings.TrimLeft(path, "/"), strings.TrimLeft(c.pathPrefix, "/")) {
 			return nil
 		}
-		relPath, err := filepath.Rel(base, path)
+		relPath, err := filepath.Rel(s.Base(), path)
 		if err != nil {
 			return err
 		}

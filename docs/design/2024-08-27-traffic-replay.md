@@ -215,10 +215,11 @@ curl -X GET "localhost:3080/api/traffic/show"
 
 The arguments `input` and `output` specify the directory where traffic files are placed. A filename is enough for the current design, but a directory is more extensible because it can reserve more files storing metrics and traffic metadata.
 
-In standalone service mode, use `--allowed-dirs` to grant the traffic API access to specific local directories. Supply absolute paths, separated by commas or by repeating the flag. By default the API cannot read or write any traffic files. The following example allows `/data/replay`, so later service-mode requests must use paths under that directory.
+In standalone service mode, use `--allowed-dirs` to grant the traffic API access to specific local directories. Supply absolute paths, separated by commas or by repeating the flag. By default the API cannot read or write any traffic files. The following example allows `/data/replay`, so later service-mode requests must use paths under that directory. The service command waits until it is stopped, so run the `curl` request from another terminal.
 
 ```shell
 replayer --service-mode --pprof-addr=127.0.0.1:3080 --addr=127.0.0.1:4000 --allowed-dirs=/data/replay
+# Run this request from another terminal while the service is running.
 curl -X POST "127.0.0.1:3080/api/traffic/replay" -d "input=/data/replay&speed=1.0&username=root&password=123456"
 ```
 
