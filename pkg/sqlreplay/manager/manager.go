@@ -51,25 +51,23 @@ var _ JobManager = (*jobManager)(nil)
 type jobManager struct {
 	mu sync.Mutex
 
-	jobHistory         []Job
-	capture            capture.Capture
-	replay             replay.Replay
-	hsHandler          backend.HandshakeHandler
-	certManager        CertManager
-	cfgGetter          config.ConfigGetter
-	lg                 *zap.Logger
-	isStandalonePlayer bool
+	jobHistory  []Job
+	capture     capture.Capture
+	replay      replay.Replay
+	hsHandler   backend.HandshakeHandler
+	certManager CertManager
+	cfgGetter   config.ConfigGetter
+	lg          *zap.Logger
 }
 
-func NewJobManager(lg *zap.Logger, cfgGetter config.ConfigGetter, certMgr CertManager, idMgr *id.IDManager, hsHandler backend.HandshakeHandler, isStandalonePlayer bool) *jobManager {
+func NewJobManager(lg *zap.Logger, cfgGetter config.ConfigGetter, certMgr CertManager, idMgr *id.IDManager, hsHandler backend.HandshakeHandler) *jobManager {
 	return &jobManager{
-		lg:                 lg,
-		capture:            capture.NewCapture(lg.Named("capture")),
-		replay:             replay.NewReplay(lg.Named("replay"), idMgr),
-		hsHandler:          hsHandler,
-		cfgGetter:          cfgGetter,
-		certManager:        certMgr,
-		isStandalonePlayer: isStandalonePlayer,
+		lg:          lg,
+		capture:     capture.NewCapture(lg.Named("capture")),
+		replay:      replay.NewReplay(lg.Named("replay"), idMgr),
+		hsHandler:   hsHandler,
+		cfgGetter:   cfgGetter,
+		certManager: certMgr,
 	}
 }
 
@@ -138,11 +136,7 @@ func (jm *jobManager) StartReplay(cfg replay.ReplayConfig) error {
 	}
 
 	if len(cfg.Addr) > 0 {
-		if !jm.isStandalonePlayer {
-			return errors.Errorf("Addr is not allowed in replay config in a TiProxy node")
-		}
-		// override the hsHandler
-		jm.hsHandler = backend.NewStaticHandshakeHandler(cfg.Addr)
+		return errors.New("Addr is not allowed in replay config")
 	}
 
 	cfg.ConfigGetter = jm.cfgGetter

@@ -16,6 +16,7 @@ import (
 	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/pkg/manager/id"
+	"github.com/pingcap/tiproxy/pkg/proxy/backend"
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/capture"
 	"github.com/pingcap/tiproxy/pkg/sqlreplay/cmd"
@@ -27,7 +28,7 @@ import (
 func TestStartReplayAppliesRedactInfoLog(t *testing.T) {
 	cfg := config.NewConfig()
 	cfg.Security.RedactInfoLog = config.RedactInfoLogMarker
-	mgr := NewJobManager(zap.NewNop(), fixedConfig(cfg), &mockCertMgr{}, nil, nil, false)
+	mgr := NewJobManager(zap.NewNop(), fixedConfig(cfg), &mockCertMgr{}, nil, nil)
 	defer mgr.Close()
 	rep := &mockReplay{}
 	mgr.capture = &mockCapture{}
@@ -44,7 +45,7 @@ func TestStartReplayAppliesRedactInfoLog(t *testing.T) {
 }
 
 func TestStartAndStop(t *testing.T) {
-	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil, false)
+	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil)
 	defer mgr.Close()
 	cpt, rep := &mockCapture{}, &mockReplay{}
 	mgr.capture, mgr.replay = cpt, rep
@@ -91,7 +92,7 @@ func TestMarshalJobHistory(t *testing.T) {
 	require.NoError(t, err)
 	endTime, err := time.Parse("2006-01-02 15:04:05", "2020-01-01 02:01:01")
 	require.NoError(t, err)
-	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil, false)
+	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil)
 	mgr.jobHistory = []Job{
 		&captureJob{
 			job: job{
@@ -193,7 +194,7 @@ func TestMarshalJobHistory(t *testing.T) {
 }
 
 func TestHistoryLen(t *testing.T) {
-	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, nil, nil, false)
+	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, nil, nil)
 	defer mgr.Close()
 	cpt, rep := &mockCapture{}, &mockReplay{}
 	mgr.capture, mgr.replay = cpt, rep
@@ -208,26 +209,17 @@ func TestHistoryLen(t *testing.T) {
 }
 
 func TestAllowAddrOnlyForStandaloneService(t *testing.T) {
-	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil, false)
+	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil)
 	defer mgr.Close()
 
 	err := mgr.StartReplay(replay.ReplayConfig{
 		Addr: "127.0.0.100:10000",
 	})
-	require.ErrorContains(t, err, "Addr is not allowed in replay config in a TiProxy node")
-
-	mgr2 := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil, true)
-	defer mgr2.Close()
-	mgr2.capture, mgr2.replay = &mockCapture{}, &mockReplay{}
-
-	err = mgr2.StartReplay(replay.ReplayConfig{
-		Addr: "127.0.0.100:10000",
-	})
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "Addr is not allowed in replay config")
 }
 
 func TestAvoidConcurrentReplay(t *testing.T) {
-	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil, true)
+	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil)
 	defer mgr.Close()
 	mgr.replay = &mockReplay{}
 
@@ -241,7 +233,6 @@ func TestAvoidConcurrentReplay(t *testing.T) {
 			defer wg.Done()
 
 			err := mgr.StartReplay(replay.ReplayConfig{
-				Addr:            "127.0.0.1:10000",
 				Input:           "/tmp/traffic",
 				Username:        "root",
 				StartTime:       time.Now(),
@@ -323,11 +314,11 @@ func TestShowDuringGracefulCancel(t *testing.T) {
 func startBlockingReplay(t *testing.T) (*jobManager, *silentBackend) {
 	t.Helper()
 
-	backend := newSilentBackend(t)
+	downstream := newSilentBackend(t)
 	dir := t.TempDir()
 	writeNativeLog(t, dir)
 
-	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil, true)
+	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), backend.NewStaticHandshakeHandler(downstream.Addr()))
 	cfg := replay.ReplayConfig{
 		Input:           dir,
 		Format:          cmd.FormatNative,
@@ -335,11 +326,10 @@ func startBlockingReplay(t *testing.T) (*jobManager, *silentBackend) {
 		ReadOnly:        true,
 		StartTime:       time.Now().Add(-time.Second),
 		PSCloseStrategy: cmd.PSCloseStrategyDirected,
-		Addr:            backend.Addr(),
 	}
 	require.NoError(t, mgr.StartReplay(cfg))
-	backend.WaitAccepted(t, time.Second)
-	return mgr, backend
+	downstream.WaitAccepted(t, time.Second)
+	return mgr, downstream
 }
 
 func writeNativeLog(t *testing.T, dir string) {
