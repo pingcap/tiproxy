@@ -257,7 +257,7 @@ func cancelJob(t *testing.T, doHTTP doHTTPFunc) {
 	})
 }
 
-func TestTrafficReplayRejectsAddr(t *testing.T) {
+func TestTrafficReplayIgnoresAddr(t *testing.T) {
 	server, doHTTP := createServer(t)
 	cfg := server.mgr.CfgMgr.GetConfig()
 	cfg.EnableTrafficReplay = true
@@ -269,11 +269,12 @@ func TestTrafficReplayRejectsAddr(t *testing.T) {
 		reader: cli.GetFormReader(map[string]string{"input": root, "addr": "127.0.0.1:4000", "dryrun": "true"}),
 		header: map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
 	}, func(t *testing.T, r *http.Response) {
-		require.Equal(t, http.StatusBadRequest, r.StatusCode)
+		require.Equal(t, http.StatusOK, r.StatusCode)
 		all, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
-		require.Contains(t, string(all), "addr is not allowed")
-		require.Empty(t, mgr.curJob)
+		require.Equal(t, "replay started", string(all))
+		require.Equal(t, "replay", mgr.curJob)
+		require.Empty(t, mgr.replayCfg.Addr)
 	})
 }
 
