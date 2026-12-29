@@ -37,7 +37,6 @@ import (
 	"github.com/pingcap/tiproxy/pkg/util/waitgroup"
 	"github.com/siddontang/go/hack"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 )
 
 const (
@@ -885,34 +884,26 @@ func (r *replay) openExecInfoLogger() (*zap.Logger, io.Closer, error) {
 	if len(r.cfg.OutputPath) == 0 {
 		return nil, nil, nil
 	}
-	if r.cfg.AllowedDirs == nil {
-		lg, _, _, err := logger.BuildLogger(&config.Log{
-			Encoder: "json",
-			Simple:  true,
-			LogOnline: config.LogOnline{
-				LogFile: config.LogFile{
-					Filename: r.cfg.OutputPath,
-					MaxSize:  100,
-				},
+	// Reuse lumberjack for rotation, 0600 files, and missing parent directories.
+	// The API has already resolved OutputPath under the allowlist. lumberjack
+	// still opens and rotates by pathname, so a local writer who replaces that
+	// file with an escaping symlink after the check can redirect later writes.
+	// Containing those opens would need a custom rotating sink, which is a
+	// larger change than this replay path should take.
+	lg, _, _, err := logger.BuildLogger(&config.Log{
+		Encoder: "json",
+		Simple:  true,
+		LogOnline: config.LogOnline{
+			LogFile: config.LogFile{
+				Filename: r.cfg.OutputPath,
+				MaxSize:  100,
 			},
-		})
-		if err != nil {
-			r.lg.Error("build logger failed", zap.Error(err))
-		}
-		return lg, nil, err
-	}
-	file, err := store.OpenLocalFile(r.cfg.OutputPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644, r.cfg.AllowedDirs)
+		},
+	})
 	if err != nil {
-		r.lg.Error("open replay output failed", zap.Error(err))
-		return nil, nil, err
+		r.lg.Error("build logger failed", zap.Error(err))
 	}
-	encfg := zap.NewProductionEncoderConfig()
-	encfg.LevelKey = ""
-	encfg.CallerKey = ""
-	encfg.TimeKey = ""
-	encfg.MessageKey = ""
-	lg := zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(encfg), zapcore.AddSync(file), zap.InfoLevel))
-	return lg, file, nil
+	return lg, nil, err
 }
 
 // stop is called when replaying commands fails or finishes, so no connection should be running.

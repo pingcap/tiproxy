@@ -26,16 +26,17 @@ func TestOpenTrafficFileRejectsEscapingSymlink(t *testing.T) {
 	require.NoError(t, err)
 	defer st.Close()
 
-	reader, err := openTrafficFile(context.Background(), st, "traffic-2026-01-01T00-00-00.000.log", &storeapi.ReaderOption{}, nil)
+	allowed := []string{dir}
+	reader, err := openTrafficFile(context.Background(), st, "traffic-2026-01-01T00-00-00.000.log", &storeapi.ReaderOption{}, allowed)
 	require.NoError(t, err)
 	data, err := io.ReadAll(reader)
 	require.NoError(t, err)
 	require.Equal(t, "inside", string(data))
 	require.NoError(t, reader.Close())
 
-	_, err = openTrafficFile(context.Background(), st, "tidb-audit-2026-01-01T00-00-00.log", &storeapi.ReaderOption{}, nil)
+	_, err = openTrafficFile(context.Background(), st, "tidb-audit-2026-01-01T00-00-00.log", &storeapi.ReaderOption{}, allowed)
 	require.Error(t, err)
-	_, err = readTrafficFile(context.Background(), st, "meta", nil)
+	_, err = readTrafficFile(context.Background(), st, "meta", allowed)
 	require.Error(t, err)
 }
 
@@ -43,12 +44,17 @@ func TestOpenTrafficFileKeepsInDirSymlink(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "traffic-2026-01-01T00-00-00.000.log"), []byte("inside"), 0o644))
 	require.NoError(t, os.Symlink("traffic-2026-01-01T00-00-00.000.log", filepath.Join(dir, "alias.log")))
+	require.NoError(t, os.Symlink(filepath.Join(dir, "traffic-2026-01-01T00-00-00.000.log"), filepath.Join(dir, "abs-alias.log")))
 
 	st, err := NewStorage(dir)
 	require.NoError(t, err)
 	defer st.Close()
 
-	data, err := readTrafficFile(context.Background(), st, "alias.log", nil)
+	data, err := readTrafficFile(context.Background(), st, "alias.log", []string{dir})
+	require.NoError(t, err)
+	require.Equal(t, "inside", string(data))
+
+	data, err = readTrafficFile(context.Background(), st, "abs-alias.log", nil)
 	require.NoError(t, err)
 	require.Equal(t, "inside", string(data))
 }
@@ -103,7 +109,8 @@ func TestCreateTrafficFileRejectsEscapingSymlink(t *testing.T) {
 	require.NoError(t, err)
 	defer st.Close()
 
-	_, err = createTrafficFile(context.Background(), st, "traffic.log", &storeapi.WriterOption{}, nil)
+	allowed := []string{dir}
+	_, err = createTrafficFile(context.Background(), st, "traffic.log", &storeapi.WriterOption{}, allowed)
 	require.Error(t, err)
 	data, err := os.ReadFile(filepath.Join(outside, "secret.log"))
 	require.NoError(t, err)
@@ -111,7 +118,7 @@ func TestCreateTrafficFileRejectsEscapingSymlink(t *testing.T) {
 
 	require.NoError(t, os.Remove(filepath.Join(dir, "traffic.log")))
 	require.NoError(t, os.Symlink(filepath.Join(outside, "secret.log"), filepath.Join(dir, "meta")))
-	_ = writeTrafficFile(context.Background(), st, "meta", []byte("inside"), nil)
+	_ = writeTrafficFile(context.Background(), st, "meta", []byte("inside"), allowed)
 	data, err = os.ReadFile(filepath.Join(outside, "secret.log"))
 	require.NoError(t, err)
 	require.Equal(t, "outside", string(data))

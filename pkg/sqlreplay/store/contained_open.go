@@ -21,11 +21,12 @@ import (
 
 const localFilePerm os.FileMode = 0o644
 
-// openTrafficFile opens one traffic object. Local files are opened through a
-// directory handle so a child symlink cannot escape the job directory.
+// openTrafficFile opens one traffic object. A nil allowlist keeps the storage
+// reader so one-shot CLI replay can follow absolute child symlinks. A non-nil
+// allowlist opens local files through a directory handle.
 func openTrafficFile(ctx context.Context, storage storeapi.Storage, name string, o *storeapi.ReaderOption, allowedDirs []string) (objectio.Reader, error) {
 	base, ok := localStorageBase(storage)
-	if !ok {
+	if !ok || allowedDirs == nil {
 		return storage.Open(ctx, name, o)
 	}
 	root, err := openJobRoot(base, allowedDirs)
@@ -55,7 +56,7 @@ func openTrafficFile(ctx context.Context, storage storeapi.Storage, name string,
 
 func readTrafficFile(ctx context.Context, storage storeapi.Storage, name string, allowedDirs []string) ([]byte, error) {
 	base, ok := localStorageBase(storage)
-	if !ok {
+	if !ok || allowedDirs == nil {
 		return storage.ReadFile(ctx, name)
 	}
 	root, err := openJobRoot(base, allowedDirs)
@@ -72,7 +73,7 @@ func readTrafficFile(ctx context.Context, storage storeapi.Storage, name string,
 
 func trafficFileExists(ctx context.Context, storage storeapi.Storage, name string, allowedDirs []string) (bool, error) {
 	base, ok := localStorageBase(storage)
-	if !ok {
+	if !ok || allowedDirs == nil {
 		return storage.FileExists(ctx, name)
 	}
 	root, err := openJobRoot(base, allowedDirs)
@@ -166,7 +167,7 @@ func openAllowedRoot(jobPath string, allowedDirs []string) (*os.Root, string, er
 
 func createTrafficFile(ctx context.Context, storage storeapi.Storage, name string, option *storeapi.WriterOption, allowedDirs []string) (objectio.Writer, error) {
 	base, ok := localStorageBase(storage)
-	if !ok {
+	if !ok || allowedDirs == nil {
 		return storage.Create(ctx, name, option)
 	}
 	root, err := openJobRoot(base, allowedDirs)
@@ -190,7 +191,7 @@ func createTrafficFile(ctx context.Context, storage storeapi.Storage, name strin
 
 func writeTrafficFile(ctx context.Context, storage storeapi.Storage, name string, data []byte, allowedDirs []string) error {
 	base, ok := localStorageBase(storage)
-	if !ok {
+	if !ok || allowedDirs == nil {
 		return storage.WriteFile(ctx, name, data)
 	}
 	root, err := openJobRoot(base, allowedDirs)
@@ -216,7 +217,7 @@ func writeTrafficFile(ctx context.Context, storage storeapi.Storage, name string
 
 func deleteTrafficFile(ctx context.Context, storage storeapi.Storage, name string, allowedDirs []string) error {
 	base, ok := localStorageBase(storage)
-	if !ok {
+	if !ok || allowedDirs == nil {
 		return storage.DeleteFile(ctx, name)
 	}
 	root, err := openJobRoot(base, allowedDirs)
@@ -241,7 +242,11 @@ func OpenLocalFile(path string, flag int, perm os.FileMode, allowedDirs []string
 		return nil, err
 	}
 	defer root.Close()
-	return root.OpenFile(filepath.Base(path), flag, perm)
+	f, err := root.OpenFile(filepath.Base(path), flag, perm)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return f, nil
 }
 
 func mkdirParent(root *os.Root, name string) error {

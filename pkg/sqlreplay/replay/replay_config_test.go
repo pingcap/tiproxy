@@ -5,6 +5,7 @@ package replay
 
 import (
 	"encoding/json"
+	"net"
 	"net/url"
 	"strings"
 	"testing"
@@ -30,11 +31,16 @@ func TestNormalizeAddr(t *testing.T) {
 	for _, addr := range []string{
 		"127.0.0.1:4000", " 127.0.0.1:4000 ", "[::1]:4000", "[fe80::1%en0]:4000",
 		"localhost:1", "tidb-0.example.com:4000", "TiDB.example.com.:65535",
-		"127.0.0.1:http", "[::1]:mysql", "localhost:http",
+		"127.0.0.1:http", "[::1]:http", "localhost:http", "db_primary.test.:4000",
 	} {
 		got, err := NormalizeAddr(addr)
 		require.NoError(t, err, addr)
 		require.Equal(t, strings.TrimSpace(addr), got)
+	}
+	if _, err := net.LookupPort("tcp", "mysql"); err == nil {
+		got, err := NormalizeAddr("[::1]:mysql")
+		require.NoError(t, err)
+		require.Equal(t, "[::1]:mysql", got)
 	}
 	for _, addr := range []string{
 		"", " ", "127.0.0.1", "127.0.0.1:", ":4000", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:not-a-real-service-xyz",
