@@ -146,13 +146,17 @@ redact-info-log = true
 # require-backend-tls = false
 # The traffic encryption key file must be a regular file owned by the TiProxy
 # user with mode 0600, in a directory that group and others cannot write.
+# On Windows, TiProxy checks that the path is a regular file and does not
+# enforce owner-only ACLs.
 # Capture signs new files with encryption-key-path.
-# After rotation, keep the old key in encryption-previous-key-paths until every
-# capture signed with that key has expired. If a key is compromised, rotate it,
-# keep the old key only long enough to recapture or retire those files, then
-# remove the previous path. Replacing TLS certificate and private-key files
-# rotates the certificate TiProxy presents. Peers reject a leaked certificate
-# only after revocation is enforced by those peers or the trust store is changed.
+# To rotate, keep the current key file, write the replacement to a different
+# file, point encryption-key-path at the new file, and add the old path to
+# encryption-previous-key-paths. Keep the old key until every capture signed
+# with it has expired. If a key is compromised, rotate it, keep the old key
+# only long enough to recapture or retire those files, then remove the previous
+# path. Replacing TLS certificate and private-key files rotates the certificate
+# TiProxy presents. Peers reject a leaked certificate only after revocation is
+# enforced by those peers or the trust store is changed.
 # encryption-key-path = "/var/lib/tiproxy/traffic.key"
 # encryption-previous-key-paths = ["/var/lib/tiproxy/traffic.key.1"]
 

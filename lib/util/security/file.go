@@ -16,7 +16,7 @@ import (
 // the current user and inaccessible to group and other users. The permission
 // check and the read use the same open file descriptor.
 func ReadOwnerOnlyFile(path string) ([]byte, error) {
-	file, err := os.Open(path)
+	file, err := openSecretFile(path)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
