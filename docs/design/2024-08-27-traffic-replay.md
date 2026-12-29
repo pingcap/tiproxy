@@ -222,9 +222,11 @@ The argument `show` shows:
 We also support TiProxy Control to be compatible with lower versions. The TiProxy Control commands:
 
 ```shell
+# /tmp/traffic must be listed in traffic-replay.allowed-dirs.
 tiproxyctl --ca=ca.pem --host=127.0.0.1 --port=3080 traffic capture --output="/tmp/traffic" --duration=1h --encryption-method=aes256-gcm
 # The password file must be mode 0600 inside a 0700 directory owned by the CLI user.
-# Replay requires TLS. --allow-plaintext lets tiproxyctl send the password over HTTP and prints a warning.
+# A nonempty replay password requires TLS unless --allow-plaintext is set.
+# --allow-plaintext lets tiproxyctl send the password over HTTP and prints a warning.
 # The server still rejects a password-bearing plaintext request from a non-loopback client.
 tiproxyctl --ca=ca.pem --host=127.0.0.1 --port=3080 traffic replay --speed=1.0 --username="u1" --password-file="$HOME/.tiproxy/replay.password" --input="/tmp/traffic"
 tiproxyctl --ca=ca.pem --host=127.0.0.1 --port=3080 traffic cancel

@@ -8,6 +8,7 @@ package security
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -37,6 +38,46 @@ func TestReadOwnerOnlyFileFollowsRelativeSymlink(t *testing.T) {
 	got, err := ReadOwnerOnlyString(link)
 	require.NoError(t, err)
 	require.Equal(t, "secret", got)
+}
+
+func TestReadOwnerOnlyFileKeepsDotDotAfterDirectorySymlink(t *testing.T) {
+	root := t.TempDir()
+	actual := filepath.Join(root, "actual")
+	sub := filepath.Join(actual, "sub")
+	require.NoError(t, os.MkdirAll(sub, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(actual, "secret"), []byte("ok\n"), 0o600))
+	alias := filepath.Join(root, "alias")
+	require.NoError(t, os.Symlink("actual/sub", alias))
+	require.NoError(t, os.Symlink("../secret", filepath.Join(sub, "link")))
+
+	got, err := ReadOwnerOnlyString(alias + "/link")
+	require.NoError(t, err)
+	require.Equal(t, "ok", got)
+
+	got, err = ReadOwnerOnlyString(alias + "/../secret")
+	require.NoError(t, err)
+	require.Equal(t, "ok", got)
+}
+
+func TestReadOwnerOnlyFileAllowsLongestOSSymlinkChain(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "secret"), []byte("chain\n"), 0o600))
+	prev := "secret"
+	var lastOK string
+	for i := 1; i <= maxSecretSymlinks; i++ {
+		name := filepath.Join(dir, "l"+strconv.Itoa(i))
+		require.NoError(t, os.Symlink(prev, name))
+		prev = filepath.Base(name)
+		if _, err := os.ReadFile(name); err != nil {
+			break
+		}
+		lastOK = name
+	}
+	require.NotEmpty(t, lastOK)
+
+	got, err := ReadOwnerOnlyString(lastOK)
+	require.NoError(t, err)
+	require.Equal(t, "chain", got)
 }
 
 func TestReadOwnerOnlyFileKeepsDeletedSuffixName(t *testing.T) {

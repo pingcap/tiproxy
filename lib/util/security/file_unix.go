@@ -7,7 +7,7 @@ package security
 
 import (
 	"os"
-	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/pingcap/tiproxy/lib/util/errors"
@@ -34,9 +34,12 @@ func checkOpenedFileDir(_ *os.File, openedInfo os.FileInfo, path string) error {
 	}
 
 	current := path
-	for jumps := 0; jumps < maxSecretSymlinks; jumps++ {
-		dirPath := filepath.Dir(current)
-		base := filepath.Base(current)
+	followed := 0
+	for {
+		// Split without cleaning so ".." stays for the kernel to resolve after
+		// directory symlinks. filepath.Dir and filepath.Join would rewrite
+		// "alias/../secret" before that happens.
+		dirPath, base := splitSecretPath(current)
 		dirFD, err := openSearchDir(dirPath)
 		if err != nil {
 			return errors.WithStack(err)
@@ -48,15 +51,20 @@ func checkOpenedFileDir(_ *os.File, openedInfo os.FileInfo, path string) error {
 			return errors.WithStack(err)
 		}
 		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+			followed++
+			if followed > maxSecretSymlinks {
+				unix.Close(dirFD)
+				return errors.Errorf("%s has too many symlinks", path)
+			}
 			target, err := readlinkat(dirFD, base)
 			unix.Close(dirFD)
 			if err != nil {
 				return err
 			}
-			if filepath.IsAbs(target) {
+			if strings.HasPrefix(target, "/") {
 				current = target
 			} else {
-				current = filepath.Join(dirPath, target)
+				current = joinSecretPath(dirPath, target)
 			}
 			continue
 		}
@@ -87,7 +95,25 @@ func checkOpenedFileDir(_ *os.File, openedInfo os.FileInfo, path string) error {
 		}
 		return nil
 	}
-	return errors.Errorf("%s has too many symlinks", path)
+}
+
+func splitSecretPath(path string) (string, string) {
+	i := strings.LastIndexByte(path, '/')
+	switch {
+	case i < 0:
+		return ".", path
+	case i == 0:
+		return "/", path[1:]
+	default:
+		return path[:i], path[i+1:]
+	}
+}
+
+func joinSecretPath(dir, elem string) string {
+	if dir == "/" {
+		return "/" + elem
+	}
+	return dir + "/" + elem
 }
 
 func readlinkat(dirFD int, name string) (string, error) {

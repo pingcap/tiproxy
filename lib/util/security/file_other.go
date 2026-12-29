@@ -1,7 +1,7 @@
 // Copyright 2026 PingCAP, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build !windows && !linux && !darwin
+//go:build !windows && !linux && !darwin && !freebsd
 
 package security
 
