@@ -42,7 +42,7 @@ func NewStorage(path string) (storeapi.Storage, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
 	defer cancel()
-	return objstore.New(ctx, backend, &storeapi.Options{
+	storage, err := objstore.New(ctx, backend, &storeapi.Options{
 		// Disable compression to be compatible with Aliyun OSS.
 		//
 		// S3 will never send compressed response, so this config changes nothing.
@@ -55,4 +55,17 @@ func NewStorage(path string) (storeapi.Storage, error) {
 			},
 		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	local, ok := storage.(*objstore.LocalStorage)
+	if !ok {
+		return storage, nil
+	}
+	contained, err := newContainedLocalStorage(local)
+	if err != nil {
+		local.Close()
+		return nil, err
+	}
+	return contained, nil
 }

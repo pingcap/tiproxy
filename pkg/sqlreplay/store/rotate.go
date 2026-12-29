@@ -494,7 +494,7 @@ func (r *rotateReader) buildWalkOption(curfileName string) *storeapi.WalkOption 
 			t := r.cfg.FileNameFilterTime.In(time.Local)
 			walkOpt.StartAfter = fmt.Sprintf("%s%s", fileNamePrefix, t.Format(logTimeLayout))
 		}
-	case *objstore.LocalStorage:
+	case *objstore.LocalStorage, *containedLocalStorage:
 		// Local relies on openFileLoop's fileTime filter for curfileName. Do not
 		// set StartAfter to curfileName here: logTimeLayout omits ".000" for zero
 		// milliseconds, so lexicographic StartAfter can skip later files incorrectly.

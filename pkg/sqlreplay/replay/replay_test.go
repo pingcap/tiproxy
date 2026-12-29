@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/errors"
@@ -1181,7 +1180,7 @@ func TestDynamicInput(t *testing.T) {
 	otherDirs := []string{}
 	for i := 0; len(locateZeroDirs) < 2 || len(otherDirs) < 1; i++ {
 		filename := fmt.Sprintf("tidb-%d/", i)
-		if _, ok := storages[0].(*objstore.LocalStorage); ok {
+		if store.IsLocalStorage(storages[0]) {
 			filename = tempDir + "/" + filename
 		}
 
