@@ -27,6 +27,18 @@ func TestReadOwnerOnlyFileSearchOnlyDirectory(t *testing.T) {
 	require.Equal(t, "secret", got)
 }
 
+func TestReadOwnerOnlyFileFollowsRelativeSymlink(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secret")
+	require.NoError(t, os.WriteFile(path, []byte("secret\n"), 0o600))
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink("secret", link))
+
+	got, err := ReadOwnerOnlyString(link)
+	require.NoError(t, err)
+	require.Equal(t, "secret", got)
+}
+
 func TestReadOwnerOnlyFileKeepsDeletedSuffixName(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "secret (deleted)")

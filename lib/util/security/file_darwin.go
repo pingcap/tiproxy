@@ -8,5 +8,8 @@ package security
 import "golang.org/x/sys/unix"
 
 func openSearchDir(path string) (int, error) {
-	return unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	// O_SEARCH opens a directory with only search permission, so a 0300 directory
+	// can still be checked through the same descriptor used for openat.
+	const oSearch = 0x40000000
+	return unix.Open(path, oSearch|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 }
