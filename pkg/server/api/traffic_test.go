@@ -257,6 +257,36 @@ func cancelJob(t *testing.T, doHTTP doHTTPFunc) {
 	})
 }
 
+func TestTrafficReplayRejectsInvalidAddr(t *testing.T) {
+	server, doHTTP := createServer(t)
+	cfg := server.mgr.CfgMgr.GetConfig()
+	cfg.EnableTrafficReplay = true
+	root := t.TempDir()
+	cfg.TrafficReplay.AllowedDirs = []string{root}
+	mgr := server.mgr.ReplayJobMgr.(*mockReplayJobManager)
+
+	postReplay := func(addr string, check func(*testing.T, *http.Response)) {
+		doHTTP(t, http.MethodPost, "/api/traffic/replay", httpOpts{
+			reader: cli.GetFormReader(map[string]string{"input": root, "addr": addr, "dryrun": "true"}),
+			header: map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+		}, check)
+	}
+	for _, addr := range []string{"   ", "not-a-host-port", "db/test:4000", ":4000", "127.0.0.1:0"} {
+		postReplay(addr, func(t *testing.T, r *http.Response) {
+			require.Equal(t, http.StatusBadRequest, r.StatusCode)
+			all, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.Contains(t, string(all), "invalid addr")
+			require.Empty(t, mgr.curJob)
+		})
+	}
+
+	postReplay(" 127.0.0.1:4000 ", func(t *testing.T, r *http.Response) {
+		require.Equal(t, http.StatusOK, r.StatusCode)
+		require.Equal(t, "127.0.0.1:4000", mgr.replayCfg.Addr)
+	})
+}
+
 func TestDisableTrafficReplay(t *testing.T) {
 	server, doHTTP := createServer(t)
 	server.mgr.CfgMgr.GetConfig().EnableTrafficReplay = false

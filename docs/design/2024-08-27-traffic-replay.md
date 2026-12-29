@@ -215,6 +215,14 @@ curl -X GET "localhost:3080/api/traffic/show"
 
 The arguments `input` and `output` specify the directory where traffic files are placed. A filename is enough for the current design, but a directory is more extensible because it can reserve more files storing metrics and traffic metadata.
 
+In standalone service mode, use `--allowed-dirs` to grant the traffic API access to specific local directories. Supply absolute paths, separated by commas or by repeating the flag. By default the API cannot read or write any traffic files.
+
+```shell
+replayer --service-mode --pprof-addr=127.0.0.1:3080 --addr=127.0.0.1:4000 --allowed-dirs=/data/replay
+```
+
+Each replay request uses the default downstream from `--addr` unless the request supplies its own `addr` field. That override applies only to the current job. TiProxy nodes reject downstream overrides.
+
 The argument `show` shows:
 - The current progress of the running capture or replay job if there's one running
 - The last run time, final progress, and error message if a job has finished

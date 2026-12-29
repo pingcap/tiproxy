@@ -5,8 +5,11 @@ package replay
 
 import (
 	"encoding/json"
+	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,7 +65,7 @@ type ReplayConfig struct {
 	ReplayerIndex uint64
 	// OutputPath is the path to output replayed sql.
 	OutputPath string
-	// Addr is the downstream address to connect to
+	// Addr overrides the standalone replayer's downstream for this job only.
 	Addr string
 	// FilterCommandWithRetry indicates whether to filter out commands that are retries according to the audit log.
 	FilterCommandWithRetry bool
@@ -93,6 +96,44 @@ func (cfg ReplayConfig) redactInfoLog() config.RedactInfoLogType {
 		return config.RedactInfoLogOn
 	}
 	return current.Security.RedactInfoLog
+}
+
+var (
+	replayHostLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+	replayIPZone    = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
+)
+
+// NormalizeAddr trims and validates a downstream host:port without resolving it.
+func NormalizeAddr(addr string) (string, error) {
+	addr = strings.TrimSpace(addr)
+	if !validReplayAddr(addr) {
+		return "", errors.New("invalid addr: expected host:port with a port between 1 and 65535")
+	}
+	return addr, nil
+}
+
+func validReplayAddr(addr string) bool {
+	if ap, err := netip.ParseAddrPort(addr); err == nil {
+		zone := ap.Addr().Zone()
+		return ap.Port() != 0 && (zone == "" || replayIPZone.MatchString(zone))
+	}
+
+	host, port, _ := strings.Cut(addr, ":")
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return false
+	}
+	// Don't accept a malformed IPv4 literal as a DNS name.
+	host = strings.TrimSuffix(host, ".")
+	if len(host) > 253 || strings.Trim(host, "0123456789.") == "" {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if !replayHostLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
 }
 
 func (cfg *ReplayConfig) Validate() ([]storeapi.Storage, error) {

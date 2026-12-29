@@ -137,12 +137,19 @@ func (jm *jobManager) StartReplay(cfg replay.ReplayConfig) error {
 		return errors.Errorf("a job is running: %s", running.String())
 	}
 
-	if len(cfg.Addr) > 0 {
+	hsHandler := jm.hsHandler
+	if cfg.Addr != "" {
 		if !jm.isStandalonePlayer {
 			return errors.Errorf("Addr is not allowed in replay config in a TiProxy node")
 		}
-		// override the hsHandler
-		jm.hsHandler = backend.NewStaticHandshakeHandler(cfg.Addr)
+		addr, err := replay.NormalizeAddr(cfg.Addr)
+		if err != nil {
+			return err
+		}
+		cfg.Addr = addr
+		if !cfg.DryRun {
+			hsHandler = backend.NewStaticHandshakeHandler(addr)
+		}
 	}
 
 	cfg.ConfigGetter = jm.cfgGetter
@@ -155,7 +162,7 @@ func (jm *jobManager) StartReplay(cfg replay.ReplayConfig) error {
 	}
 	current := jm.cfgGetter.GetConfig()
 	// TODO: support update configs online
-	err := jm.replay.Start(cfg, jm.certManager.SQLTLS(), jm.hsHandler, &backend.BCConfig{
+	err := jm.replay.Start(cfg, jm.certManager.SQLTLS(), hsHandler, &backend.BCConfig{
 		ProxyProtocol:       current.Proxy.ProxyProtocol != "",
 		RequireBackendTLS:   current.Security.RequireBackendTLS,
 		GetBackendTLSConfig: jm.certManager.SQLTLS,
