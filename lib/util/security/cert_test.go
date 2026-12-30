@@ -4,6 +4,7 @@
 package security
 
 import (
+	"bytes"
 	"crypto/tls"
 	"net"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"github.com/pingcap/tiproxy/lib/util/logger"
 	"github.com/pingcap/tiproxy/lib/util/waitgroup"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 func TestCertServer(t *testing.T) {
@@ -500,4 +503,127 @@ func TestCommonName(t *testing.T) {
 			require.Error(t, serverErr, "case %d", i)
 		}
 	}
+}
+
+func TestServerCertAllowedCNRequiresCA(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert")
+	keyPath := filepath.Join(dir, "key")
+	caPath := filepath.Join(dir, "ca")
+	require.NoError(t, CreateTLSCertificates(lg, certPath, keyPath, caPath, 2048, DefaultCertExpiration, ""))
+
+	serverCert := NewCert(true)
+	serverCert.SetConfig(config.TLSConfig{
+		Cert:          certPath,
+		Key:           keyPath,
+		CertAllowedCN: []string{"tidb"},
+	})
+	serverTLS, err := serverCert.Reload(lg)
+	require.EqualError(t, err, "cert-allowed-cn requires ca to verify client certificates")
+	require.Nil(t, serverTLS)
+}
+
+func TestServerAllowedCNWithoutCertRequiresCA(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	serverCert := NewCert(true)
+	serverCert.SetConfig(config.TLSConfig{
+		CertAllowedCN: []string{"tidb"},
+	})
+	serverTLS, err := serverCert.Reload(lg)
+	require.EqualError(t, err, "cert-allowed-cn requires ca to verify client certificates")
+	require.Nil(t, serverTLS)
+
+	serverCert.SetConfig(config.TLSConfig{})
+	serverTLS, err = serverCert.Reload(lg)
+	require.NoError(t, err)
+	require.Nil(t, serverTLS)
+}
+
+func TestServerRejectedAllowedCNReloadKeepsCertificate(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	dir := t.TempDir()
+	certPathA := filepath.Join(dir, "a", "cert")
+	keyPathA := filepath.Join(dir, "a", "key")
+	caPathA := filepath.Join(dir, "a", "ca")
+	certPathB := filepath.Join(dir, "b", "cert")
+	keyPathB := filepath.Join(dir, "b", "key")
+	caPathB := filepath.Join(dir, "b", "ca")
+	require.NoError(t, CreateTLSCertificates(lg, certPathA, keyPathA, caPathA, 2048, DefaultCertExpiration, "server-a"))
+	require.NoError(t, CreateTLSCertificates(lg, certPathB, keyPathB, caPathB, 2048, DefaultCertExpiration, "server-b"))
+
+	serverCert := NewCert(true)
+	serverCert.SetConfig(config.TLSConfig{
+		Cert: certPathA,
+		Key:  keyPathA,
+	})
+	serverTLS, err := serverCert.Reload(lg)
+	require.NoError(t, err)
+	certA, err := serverTLS.GetCertificate(nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, certA.Certificate)
+
+	serverCert.SetConfig(config.TLSConfig{
+		Cert:          certPathB,
+		Key:           keyPathB,
+		CertAllowedCN: []string{"tidb"},
+	})
+	rejected, err := serverCert.Reload(lg)
+	require.EqualError(t, err, "cert-allowed-cn requires ca to verify client certificates")
+	require.Nil(t, rejected)
+
+	kept, err := serverTLS.GetCertificate(nil)
+	require.NoError(t, err)
+	require.Equal(t, certA.Certificate, kept.Certificate)
+}
+
+func TestServerCAAndAllowedCN(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert")
+	keyPath := filepath.Join(dir, "key")
+	caPath := filepath.Join(dir, "ca")
+	require.NoError(t, CreateTLSCertificates(lg, certPath, keyPath, caPath, 2048, DefaultCertExpiration, "tidb"))
+
+	serverCert := NewCert(true)
+	serverCert.SetConfig(config.TLSConfig{
+		Cert:          certPath,
+		Key:           keyPath,
+		CA:            caPath,
+		CertAllowedCN: []string{"tidb"},
+	})
+	serverTLS, err := serverCert.Reload(lg)
+	require.NoError(t, err)
+	require.Equal(t, tls.RequireAndVerifyClientCert, serverTLS.ClientAuth)
+	require.NotNil(t, serverTLS.ClientCAs)
+	require.NotNil(t, serverTLS.VerifyPeerCertificate)
+}
+
+func TestServerNoCALogsWithoutClientAuth(t *testing.T) {
+	setupLg, _ := logger.CreateLoggerForTest(t)
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert")
+	keyPath := filepath.Join(dir, "key")
+	caPath := filepath.Join(dir, "ca")
+	require.NoError(t, CreateTLSCertificates(setupLg, certPath, keyPath, caPath, 2048, DefaultCertExpiration, ""))
+
+	var buf bytes.Buffer
+	lg := zap.New(zapcore.NewCore(
+		zapcore.NewConsoleEncoder(zap.NewDevelopmentEncoderConfig()),
+		zapcore.AddSync(&buf),
+		zap.InfoLevel,
+	))
+
+	serverCert := NewCert(true)
+	serverCert.SetConfig(config.TLSConfig{
+		Cert: certPath,
+		Key:  keyPath,
+	})
+	serverTLS, err := serverCert.Reload(lg)
+	require.NoError(t, err)
+	require.NotNil(t, serverTLS)
+	require.Equal(t, tls.NoClientCert, serverTLS.ClientAuth)
+	require.Nil(t, serverTLS.ClientCAs)
+	require.Contains(t, buf.String(), "no CA configured, server will not authenticate clients and cert-allowed-cn is not enforced")
+	require.Contains(t, buf.String(), "INFO")
 }

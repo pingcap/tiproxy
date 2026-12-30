@@ -64,6 +64,18 @@ func (s *Security) Check() error {
 			return errors.Wrapf(ErrInvalidConfigValue, "invalid %s %q, must be 1.2 or 1.3", field.name, field.ver)
 		}
 	}
+	cnFields := []struct {
+		name string
+		cfg  TLSConfig
+	}{
+		{"security.server-tls", s.ServerSQLTLS},
+		{"security.server-http-tls", s.ServerHTTPTLS},
+	}
+	for _, field := range cnFields {
+		if len(field.cfg.CertAllowedCN) > 0 && !field.cfg.HasCA() {
+			return errors.Wrapf(ErrInvalidConfigValue, "%s.cert-allowed-cn requires ca to verify client certificates", field.name)
+		}
+	}
 	return nil
 }
 

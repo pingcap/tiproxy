@@ -156,6 +156,8 @@ redact-info-log = true
 	[security.server-http-tls]
 	# proxy HTTP port will use this
 	# auto-certs = true
+	# auto-certs alone does not authenticate clients.
+	# A nonempty cert-allowed-cn without ca is rejected, including when auto-certs is enabled.
 	# cert-allowed-cn = ["tiproxy", "tidb", "test-client", "prometheus"]
 
 # require-backend-tls = false
