@@ -16,7 +16,7 @@ require (
 	github.com/google/uuid v1.6.1-0.20241114170450-2d3c2a9cc518
 	github.com/grpc-ecosystem/go-grpc-middleware v1.4.0
 	github.com/j-keck/arping v1.0.3
-	github.com/klauspost/compress v1.19.0
+	github.com/klauspost/compress v1.20.2
 	github.com/pelletier/go-toml/v2 v2.2.2
 	github.com/pingcap/kvproto v0.0.0-20261016101550-f8ad079c8e98
 	github.com/pingcap/metering_sdk v0.0.0-20261118092607-18aaee053664
