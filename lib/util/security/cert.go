@@ -170,6 +170,9 @@ func (ci *CertInfo) buildServerConfig(lg *zap.Logger) (*tls.Config, error) {
 			return nil, nil
 		}
 	}
+	if len(cfg.CertAllowedCN) > 0 && !cfg.HasCA() {
+		return nil, errors.New("cert-allowed-cn requires ca to verify client certificates")
+	}
 
 	tcfg := &tls.Config{
 		MinVersion:           minVer,
@@ -217,9 +220,6 @@ func (ci *CertInfo) buildServerConfig(lg *zap.Logger) (*tls.Config, error) {
 	}
 
 	if !cfg.HasCA() {
-		if len(cfg.CertAllowedCN) > 0 {
-			return nil, errors.New("cert-allowed-cn requires ca to verify client certificates")
-		}
 		lg.Info("no CA configured, server will not authenticate clients and cert-allowed-cn is not enforced")
 		return tcfg, nil
 	}

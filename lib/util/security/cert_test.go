@@ -671,6 +671,43 @@ func TestServerCertAllowedCNRequiresCA(t *testing.T) {
 	require.Nil(t, serverTLS)
 }
 
+func TestServerRejectedAllowedCNReloadKeepsCertificate(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	dir := t.TempDir()
+	certPathA := filepath.Join(dir, "a", "cert")
+	keyPathA := filepath.Join(dir, "a", "key")
+	caPathA := filepath.Join(dir, "a", "ca")
+	certPathB := filepath.Join(dir, "b", "cert")
+	keyPathB := filepath.Join(dir, "b", "key")
+	caPathB := filepath.Join(dir, "b", "ca")
+	require.NoError(t, CreateTLSCertificates(lg, certPathA, keyPathA, caPathA, 2048, DefaultCertExpiration, "server-a"))
+	require.NoError(t, CreateTLSCertificates(lg, certPathB, keyPathB, caPathB, 2048, DefaultCertExpiration, "server-b"))
+
+	serverCert := NewCert(true)
+	serverCert.SetConfig(config.TLSConfig{
+		Cert: certPathA,
+		Key:  keyPathA,
+	})
+	serverTLS, err := serverCert.Reload(lg)
+	require.NoError(t, err)
+	certA, err := serverTLS.GetCertificate(nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, certA.Certificate)
+
+	serverCert.SetConfig(config.TLSConfig{
+		Cert:          certPathB,
+		Key:           keyPathB,
+		CertAllowedCN: []string{"tidb"},
+	})
+	rejected, err := serverCert.Reload(lg)
+	require.EqualError(t, err, "cert-allowed-cn requires ca to verify client certificates")
+	require.Nil(t, rejected)
+
+	kept, err := serverTLS.GetCertificate(nil)
+	require.NoError(t, err)
+	require.Equal(t, certA.Certificate, kept.Certificate)
+}
+
 func TestServerCAAndAllowedCN(t *testing.T) {
 	lg, _ := logger.CreateLoggerForTest(t)
 	dir := t.TempDir()
