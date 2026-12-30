@@ -19,6 +19,37 @@ func TestPreviousKeysRequireCurrentKey(t *testing.T) {
 	require.NoError(t, cfg.Check())
 }
 
+func TestCertAllowedCNRequiresCA(t *testing.T) {
+	t.Run("server-tls without ca", func(t *testing.T) {
+		cfg := NewConfig()
+		cfg.Security.ServerSQLTLS.CertAllowedCN = []string{"tidb"}
+		require.ErrorIs(t, cfg.Check(), ErrInvalidConfigValue)
+	})
+	t.Run("server-http-tls without ca", func(t *testing.T) {
+		cfg := NewConfig()
+		cfg.Security.ServerHTTPTLS.CertAllowedCN = []string{"tiproxy"}
+		require.ErrorIs(t, cfg.Check(), ErrInvalidConfigValue)
+	})
+	t.Run("server-tls with ca", func(t *testing.T) {
+		cfg := NewConfig()
+		cfg.Security.ServerSQLTLS.CA = "ca.pem"
+		cfg.Security.ServerSQLTLS.CertAllowedCN = []string{"tidb"}
+		require.NoError(t, cfg.Check())
+	})
+	t.Run("server-http-tls with ca", func(t *testing.T) {
+		cfg := NewConfig()
+		cfg.Security.ServerHTTPTLS.CA = "ca.pem"
+		cfg.Security.ServerHTTPTLS.CertAllowedCN = []string{"tiproxy"}
+		require.NoError(t, cfg.Check())
+	})
+	t.Run("auto-certs without cert-allowed-cn", func(t *testing.T) {
+		cfg := NewConfig()
+		cfg.Security.ServerSQLTLS.AutoCerts = true
+		cfg.Security.ServerHTTPTLS.AutoCerts = true
+		require.NoError(t, cfg.Check())
+	})
+}
+
 func TestRedactInfoLogDefault(t *testing.T) {
 	require.Equal(t, RedactInfoLogOn, NewConfig().Security.RedactInfoLog)
 }
