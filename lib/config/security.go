@@ -82,6 +82,18 @@ func (s *Security) Check() error {
 	if len(s.EncryptionPreviousKeyPaths) > 0 && s.EncryptionKeyPath == "" {
 		return errors.Wrapf(ErrInvalidConfigValue, "security.encryption-previous-key-paths requires security.encryption-key-path")
 	}
+	cnFields := []struct {
+		name string
+		cfg  TLSConfig
+	}{
+		{"security.server-tls", s.ServerSQLTLS},
+		{"security.server-http-tls", s.ServerHTTPTLS},
+	}
+	for _, field := range cnFields {
+		if len(field.cfg.CertAllowedCN) > 0 && !field.cfg.HasCA() {
+			return errors.Wrapf(ErrInvalidConfigValue, "%s.cert-allowed-cn requires ca to verify client certificates", field.name)
+		}
+	}
 	return nil
 }
 

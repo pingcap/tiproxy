@@ -202,6 +202,7 @@ redact-info-log = true
 	[security.server-http-tls]
 	# proxy HTTP port will use this
 	# auto-certs = true
+	# cert-allowed-cn requires ca. auto-certs alone cannot configure a client CA, so cert-allowed-cn is not enforced.
 	# cert-allowed-cn = ["tiproxy", "tidb", "test-client", "prometheus"]
 
 [advance]

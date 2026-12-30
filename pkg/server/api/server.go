@@ -138,6 +138,9 @@ func NewServer(cfg config.API, lg *zap.Logger, mgr Managers, handler HTTPHandler
 	}
 
 	if tlscfg := mgr.CertMgr.ServerHTTPTLS(); tlscfg != nil {
+		if tlscfg.ClientAuth == tls.NoClientCert {
+			lg.Warn("admin API TLS listener does not authenticate clients")
+		}
 		mux := cmux.New(h.listener)
 		mux.SetReadTimeout(DefConnTimeout)
 		plainHealthListener := mux.Match(cmux.HTTP1Fast())
