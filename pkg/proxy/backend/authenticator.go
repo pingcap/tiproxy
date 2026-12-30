@@ -24,15 +24,22 @@ const requiredFrontendCaps = pnet.ClientProtocol41
 const defRequiredBackendCaps = pnet.ClientDeprecateEOF
 const ER_INVALID_SEQUENCE = 8052
 
-// maxHandshakePacketSize limits client handshake packets to avoid OOM.
-// Most known clients send ~1-2KB handshakes: 4B capability + 4B max packet size +
-// 1B charset + 23B reserved + NUL-terminated user + auth data (lenenc/len) +
-// optional NUL-terminated db name + optional auth plugin name +
-// optional connection attributes (lenenc length + key/value pairs).
-// The SSLRequest packet is fixed 32 bytes. These stay far below 1MB in practice.
+// maxAuthPacketSize limits buffered client auth packets to avoid OOM.
+// It applies to the handshake response and COM_CHANGE_USER. Both carry a user
+// name, auth data, schema, auth plugin, and connection attributes. Known clients
+// send a few KB. The SSLRequest packet is fixed 32 bytes.
+//
+// The cap stays below MaxPayloadLen. A first physical fragment longer than the
+// cap is either the whole logical packet or the first of several MaxPayloadLen
+// fragments. Callers reject it before ReadPacket appends those fragments.
 //
 // Ref https://dev.mysql.com/doc/dev/mysql-server/9.5.0/page_protocol_connection_phase_packets_protocol_handshake_response.html
-const maxHandshakePacketSize = 1 << 20
+const maxAuthPacketSize = 1 << 20
+
+// maxAuthPacketSize must stay below the max physical payload. At or above that
+// size, the first fragment of a larger logical packet is MaxPayloadLen and the
+// length check can no longer see the bytes that follow.
+const _ = uint64(pnet.MaxPayloadLen - maxAuthPacketSize - 1)
 
 // SupportedServerCapabilities is the default supported capabilities. Other server capabilities are not supported.
 // TiDB supports ClientDeprecateEOF since v6.3.0.
@@ -288,8 +295,8 @@ func readClientHandshakePacket(clientIO pnet.PacketIO) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if firstPktLen > maxHandshakePacketSize {
-		return nil, errors.Wrapf(pnet.ErrPacketTooLarge, "handshake packet exceeds %d bytes", maxHandshakePacketSize)
+	if firstPktLen > maxAuthPacketSize {
+		return nil, errors.Wrapf(pnet.ErrPacketTooLarge, "handshake packet exceeds %d bytes", maxAuthPacketSize)
 	}
 	return clientIO.ReadPacket()
 }
