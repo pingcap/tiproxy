@@ -25,6 +25,12 @@ func TestConfigReload(t *testing.T) {
 	cfgmgr1, _, _ := testConfigManager(t, tmpcfg, "addr")
 
 	cfgmgr2, _, _ := testConfigManager(t, "", "addr")
+	apiAddr := cfgmgr2.GetConfig().API.Addr
+	for _, addr := range []string{"", "3080", "localhost:", "::1:3080"} {
+		err := cfgmgr2.SetTOMLConfig([]byte(fmt.Sprintf("api.addr = %q", addr)))
+		require.ErrorIs(t, err, config.ErrInvalidConfigValue, addr)
+		require.Equal(t, apiAddr, cfgmgr2.GetConfig().API.Addr)
+	}
 
 	cases := []struct {
 		name      string
@@ -68,13 +74,13 @@ func TestConfigReload(t *testing.T) {
 		},
 		{
 			name:   "override empty fields",
-			precfg: `api.addr = ""`,
+			precfg: `log.log-file.filename = ""`,
 			precheck: func(c *config.Config) bool {
-				return c.API.Addr == ""
+				return c.Log.LogFile.Filename == ""
 			},
-			postcfg: `api.addr = "0.0.0.0:3080"`,
+			postcfg: `log.log-file.filename = "reloaded.log"`,
 			postcheck: func(c *config.Config) bool {
-				return c.API.Addr == "0.0.0.0:3080"
+				return c.Log.LogFile.Filename == "reloaded.log"
 			},
 		},
 		{
@@ -83,9 +89,9 @@ func TestConfigReload(t *testing.T) {
 			precheck: func(c *config.Config) bool {
 				return c.API.Addr == "0.0.0.0:3080"
 			},
-			postcfg: `api.addr = "0.0.0.0:3081"`,
+			postcfg: `api.addr = ":3081"`,
 			postcheck: func(c *config.Config) bool {
-				return c.API.Addr == "0.0.0.0:3081"
+				return c.API.Addr == ":3081"
 			},
 		},
 		{

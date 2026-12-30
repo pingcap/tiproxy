@@ -6,11 +6,14 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/lib/util/security"
 	"github.com/spf13/cobra"
 )
+
+const redactedPasswordArg = "xxxxx"
 
 // replayPasswordEnv is the environment variable that supplies the replay password
 // when neither --password-file nor --password is set.
@@ -33,4 +36,23 @@ func resolveReplayPassword(cmd *cobra.Command, password, passwordFile string) (s
 		return env, nil
 	}
 	return password, nil
+}
+
+// redactPasswordFromArgs replaces --password values in args so /debug/pprof/cmdline
+// cannot echo the replay password. The kernel command line is unchanged.
+func redactPasswordFromArgs(args []string) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--password" || arg == "-password":
+			if i+1 < len(args) {
+				args[i+1] = redactedPasswordArg
+				i++
+			}
+		case strings.HasPrefix(arg, "--password="):
+			args[i] = "--password=" + redactedPasswordArg
+		case strings.HasPrefix(arg, "-password="):
+			args[i] = "-password=" + redactedPasswordArg
+		}
+	}
 }
