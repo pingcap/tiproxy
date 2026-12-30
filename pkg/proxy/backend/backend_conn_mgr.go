@@ -400,7 +400,7 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 	// makes ReadPacket append every following fragment with no total limit.
 	if cmd == pnet.ComChangeUser && firstPktLen > maxAuthPacketSize {
 		err = errors.Wrapf(pnet.ErrPacketTooLarge, "COM_CHANGE_USER packet exceeds %d bytes", maxAuthPacketSize)
-		mgr.SetQuitSourceByErr(err)
+		mgr.setQuitSourceByErr(err)
 		return
 	}
 	var request []byte
