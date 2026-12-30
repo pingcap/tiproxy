@@ -41,13 +41,13 @@ func resolveReplayPassword(cmd *cobra.Command, password, passwordFile string) (s
 // redactPasswordFromArgs replaces --password values in args so /debug/pprof/cmdline
 // cannot echo the replay password. The kernel command line is unchanged.
 func redactPasswordFromArgs(args []string) {
-	for i := 0; i < len(args); i++ {
+	// Scan backwards so masking a value cannot hide a password flag we still need to inspect.
+	for i := len(args) - 1; i >= 0; i-- {
 		arg := args[i]
 		switch {
 		case arg == "--password" || arg == "-password":
 			if i+1 < len(args) {
 				args[i+1] = redactedPasswordArg
-				i++
 			}
 		case strings.HasPrefix(arg, "--password="):
 			args[i] = "--password=" + redactedPasswordArg

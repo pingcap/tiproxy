@@ -49,4 +49,8 @@ func TestRedactPasswordFromArgs(t *testing.T) {
 	args = []string{"replayer", "--password=sentinel-secret", "--password-file", "/tmp/password"}
 	redactPasswordFromArgs(args)
 	require.Equal(t, []string{"replayer", "--password=xxxxx", "--password-file", "/tmp/password"}, args)
+
+	args = []string{"replayer", "--username", "--password", "--password", "sentinel-secret", "--service-mode"}
+	redactPasswordFromArgs(args)
+	require.Equal(t, []string{"replayer", "--username", "--password", "xxxxx", "xxxxx", "--service-mode"}, args)
 }
