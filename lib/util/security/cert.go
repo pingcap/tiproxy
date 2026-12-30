@@ -162,6 +162,9 @@ func (ci *CertInfo) buildServerConfig(lg *zap.Logger) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(cfg.CertAllowedCN) > 0 && !cfg.HasCA() {
+		return nil, errors.New("cert-allowed-cn requires ca to verify client certificates")
+	}
 	if !cfg.HasCert() {
 		if cfg.AutoCerts {
 			autoCerts = true
@@ -169,9 +172,6 @@ func (ci *CertInfo) buildServerConfig(lg *zap.Logger) (*tls.Config, error) {
 			lg.Debug("require certificates to secure clients connections, disable TLS")
 			return nil, nil
 		}
-	}
-	if len(cfg.CertAllowedCN) > 0 && !cfg.HasCA() {
-		return nil, errors.New("cert-allowed-cn requires ca to verify client certificates")
 	}
 
 	tcfg := &tls.Config{

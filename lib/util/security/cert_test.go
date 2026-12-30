@@ -671,6 +671,22 @@ func TestServerCertAllowedCNRequiresCA(t *testing.T) {
 	require.Nil(t, serverTLS)
 }
 
+func TestServerAllowedCNWithoutCertRequiresCA(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	serverCert := NewCert(true)
+	serverCert.SetConfig(config.TLSConfig{
+		CertAllowedCN: []string{"tidb"},
+	})
+	serverTLS, err := serverCert.Reload(lg)
+	require.EqualError(t, err, "cert-allowed-cn requires ca to verify client certificates")
+	require.Nil(t, serverTLS)
+
+	serverCert.SetConfig(config.TLSConfig{})
+	serverTLS, err = serverCert.Reload(lg)
+	require.NoError(t, err)
+	require.Nil(t, serverTLS)
+}
+
 func TestServerRejectedAllowedCNReloadKeepsCertificate(t *testing.T) {
 	lg, _ := logger.CreateLoggerForTest(t)
 	dir := t.TempDir()
