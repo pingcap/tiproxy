@@ -180,7 +180,6 @@ func (h *Server) TrafficReplay(c *gin.Context) {
 		return
 	}
 	cfg.OutputPath = outputPath
-	cfg.Addr = c.PostForm("addr")
 	cfg.DryRun = strings.EqualFold(c.PostForm("dryrun"), "true")
 	cfg.FilterCommandWithRetry = strings.EqualFold(c.PostForm("filtercommandwithretry"), "true")
 	if wl := strings.TrimSpace(c.PostForm("user-allowlist")); wl != "" {
