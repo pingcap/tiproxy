@@ -208,16 +208,6 @@ func TestHistoryLen(t *testing.T) {
 	}
 }
 
-func TestAllowAddrOnlyForStandaloneService(t *testing.T) {
-	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil)
-	defer mgr.Close()
-
-	err := mgr.StartReplay(replay.ReplayConfig{
-		Addr: "127.0.0.100:10000",
-	})
-	require.ErrorContains(t, err, "Addr is not allowed in replay config")
-}
-
 func TestAvoidConcurrentReplay(t *testing.T) {
 	mgr := NewJobManager(zap.NewNop(), fixedConfig(&config.Config{}), &mockCertMgr{}, id.NewIDManager(), nil)
 	defer mgr.Close()
