@@ -64,6 +64,38 @@ func (s *Security) Check() error {
 			return errors.Wrapf(ErrInvalidConfigValue, "invalid %s %q, must be 1.2 or 1.3", field.name, field.ver)
 		}
 	}
+<<<<<<< HEAD
+=======
+	expireFields := []struct {
+		name string
+		raw  string
+	}{
+		{"security.server-tls.autocert-expire-duration", s.ServerSQLTLS.AutoExpireDuration},
+		{"security.server-http-tls.autocert-expire-duration", s.ServerHTTPTLS.AutoExpireDuration},
+		{"security.cluster-tls.autocert-expire-duration", s.ClusterTLS.AutoExpireDuration},
+		{"security.sql-tls.autocert-expire-duration", s.SQLTLS.AutoExpireDuration},
+	}
+	for _, field := range expireFields {
+		if _, err := ParseAutoExpireDuration(field.raw); err != nil {
+			return errors.Wrapf(err, "invalid %s", field.name)
+		}
+	}
+	if len(s.EncryptionPreviousKeyPaths) > 0 && s.EncryptionKeyPath == "" {
+		return errors.Wrapf(ErrInvalidConfigValue, "security.encryption-previous-key-paths requires security.encryption-key-path")
+	}
+	cnFields := []struct {
+		name string
+		cfg  TLSConfig
+	}{
+		{"security.server-tls", s.ServerSQLTLS},
+		{"security.server-http-tls", s.ServerHTTPTLS},
+	}
+	for _, field := range cnFields {
+		if len(field.cfg.CertAllowedCN) > 0 && !field.cfg.HasCA() {
+			return errors.Wrapf(ErrInvalidConfigValue, "%s.cert-allowed-cn requires ca to verify client certificates", field.name)
+		}
+	}
+>>>>>>> ee3abbd9 (config, security, api: require ca when cert-allowed-cn is set (#1487))
 	return nil
 }
 
