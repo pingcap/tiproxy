@@ -24,6 +24,9 @@ type tcpConnSuite struct {
 	proxyBIO         pnet.PacketIO
 	proxyCIO         pnet.PacketIO
 	clientIO         pnet.PacketIO
+	// clientConn and proxyClientConn are the sockets under clientIO and proxyCIO.
+	clientConn      net.Conn
+	proxyClientConn net.Conn
 }
 
 func newTCPConnSuite(t *testing.T) *tcpConnSuite {
@@ -63,11 +66,13 @@ func (tc *tcpConnSuite) newConn(t *testing.T, enableRoute bool) func() {
 		}
 		clientConn, err := tc.proxyListener.Accept()
 		require.NoError(t, err)
+		tc.proxyClientConn = clientConn
 		tc.proxyCIO = pnet.NewPacketIO(clientConn, lg, pnet.DefaultConnBufferSize, pnet.WithWrapError(ErrClientConn))
 	})
 	wg.Run(func() {
 		conn, err := net.Dial("tcp", tc.proxyListener.Addr().String())
 		require.NoError(t, err)
+		tc.clientConn = conn
 		tc.clientIO = pnet.NewPacketIO(conn, lg, pnet.DefaultConnBufferSize)
 	})
 	wg.Wait()
