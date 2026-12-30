@@ -119,8 +119,14 @@ redact-info-log = true
 	[security.server-http-tls]
 	# proxy HTTP port will use this
 	# auto-certs = true
+<<<<<<< HEAD
 
 # require-backend-tls = false
+=======
+	# auto-certs alone does not authenticate clients.
+	# A nonempty cert-allowed-cn without ca is rejected, including when auto-certs is enabled.
+	# cert-allowed-cn = ["tiproxy", "tidb", "test-client", "prometheus"]
+>>>>>>> ee3abbd9 (config, security, api: require ca when cert-allowed-cn is set (#1487))
 
 [advance]
 

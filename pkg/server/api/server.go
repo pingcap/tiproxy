@@ -125,7 +125,24 @@ func NewServer(cfg config.API, lg *zap.Logger, mgr Managers, handler HTTPHandler
 	}
 
 	if tlscfg := mgr.CertMgr.ServerHTTPTLS(); tlscfg != nil {
+<<<<<<< HEAD
 		h.listener = tls.NewListener(h.listener, tlscfg)
+=======
+		if tlscfg.ClientAuth == tls.NoClientCert {
+			lg.Warn("admin API TLS listener does not authenticate clients")
+		}
+		mux := cmux.New(h.listener)
+		mux.SetReadTimeout(DefConnTimeout)
+		plainHealthListener := mux.Match(cmux.HTTP1Fast())
+		tlsListener := tls.NewListener(mux.Match(cmux.TLS()), tlscfg)
+
+		h.serveHTTP("HTTP health", plainHealthListener, h.newHTTPHealthHandler())
+		h.serveHTTP("HTTPS", tlsListener, engine.Handler())
+		h.wg.RunWithRecover(func() {
+			lg.Info("HTTP mux closed", zap.Error(mux.Serve()))
+		}, nil, h.lg)
+		return h, nil
+>>>>>>> ee3abbd9 (config, security, api: require ca when cert-allowed-cn is set (#1487))
 	}
 
 	hsrv := http.Server{
