@@ -11,16 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-<<<<<<< HEAD
-=======
-func TestPreviousKeysRequireCurrentKey(t *testing.T) {
-	cfg := NewConfig()
-	cfg.Security.EncryptionPreviousKeyPaths = []string{"old.key"}
-	require.ErrorIs(t, cfg.Check(), ErrInvalidConfigValue)
-	cfg.Security.EncryptionKeyPath = "current.key"
-	require.NoError(t, cfg.Check())
-}
-
 func TestCertAllowedCNRequiresCA(t *testing.T) {
 	t.Run("server-tls without ca", func(t *testing.T) {
 		cfg := NewConfig()
@@ -52,7 +42,6 @@ func TestCertAllowedCNRequiresCA(t *testing.T) {
 	})
 }
 
->>>>>>> ee3abbd9 (config, security, api: require ca when cert-allowed-cn is set (#1487))
 func TestRedactInfoLogDefault(t *testing.T) {
 	require.Equal(t, RedactInfoLogOn, NewConfig().Security.RedactInfoLog)
 }
