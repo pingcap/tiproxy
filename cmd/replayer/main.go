@@ -5,7 +5,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"os"
 	"os/signal"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/cmd"
+	"github.com/pingcap/tiproxy/lib/util/errors"
 	"github.com/pingcap/tiproxy/pkg/manager/cert"
 	"github.com/pingcap/tiproxy/pkg/manager/health"
 	"github.com/pingcap/tiproxy/pkg/manager/id"
@@ -53,6 +53,9 @@ func main() {
 	ignoreErrs := rootCmd.PersistentFlags().Bool("ignore-errs", false, "ignore errors when replaying")
 	bufSize := rootCmd.PersistentFlags().Int("bufsize", 100000, "the size of buffer for reordering commands from audit files. 0 means no buffering.")
 	pprofAddr := rootCmd.PersistentFlags().String("pprof-addr", "", "listen address for the HTTP API. Empty binds 127.0.0.1:3080 in service mode and 127.0.0.1:0 otherwise.")
+	httpCertFile := rootCmd.PersistentFlags().String("http-cert", "", "certificate file for the HTTP API")
+	httpKeyFile := rootCmd.PersistentFlags().String("http-key", "", "private key file for the HTTP API")
+	httpCAFile := rootCmd.PersistentFlags().String("http-ca", "", "CA file to verify HTTP API client certificates")
 	psCloseStrategy := rootCmd.PersistentFlags().String("ps-close", "directed", "the strategy to close prepared statements. Supported values: directed (close when the original prepared statement closed), always (close the prepared statement right after it's executed), never (never close prepared statements). Default is directed.")
 	dryRun := rootCmd.PersistentFlags().Bool("dry-run", false, "dry run, don't connect to TiDB")
 	checkPointFilePath := rootCmd.PersistentFlags().String("checkpoint-path", "", "the file path to store replay checkpoint information. If the file exists and not empty, the internal state will be loaded from the file to resume replaying.")
@@ -97,6 +100,9 @@ func main() {
 			EnableTrafficReplay: true,
 		}
 		cfg.Security.RedactInfoLog = redactLog
+		if err := applyServerHTTPTLS(cfg, *httpCertFile, *httpKeyFile, *httpCAFile); err != nil {
+			return err
+		}
 		lgMgr, lg, err := logger.NewLoggerManager(&cfg.Log)
 		if err != nil {
 			return err
@@ -124,7 +130,7 @@ func main() {
 		// create replay job manager
 		hsHandler := backend.NewStaticHandshakeHandler(*addr)
 		idMgr := id.NewIDManager()
-		r := mgrrp.NewJobManager(lg, cfgMgr, &nopCertManager{}, idMgr, hsHandler)
+		r := mgrrp.NewJobManager(lg, cfgMgr, certMgr, idMgr, hsHandler)
 
 		// start api server
 		mgrs := api.Managers{
@@ -214,11 +220,18 @@ func main() {
 	cmd.RunRootCommand(rootCmd)
 }
 
-var _ mgrrp.CertManager = &nopCertManager{}
-
-type nopCertManager struct{}
-
-func (c *nopCertManager) SQLTLS() *tls.Config {
+// applyServerHTTPTLS copies HTTP API certificate paths into cfg.
+// TLS stays disabled when all paths are empty. Cert and key must be set together.
+func applyServerHTTPTLS(cfg *config.Config, certFile, keyFile, caFile string) error {
+	if certFile == "" && keyFile == "" && caFile == "" {
+		return nil
+	}
+	if certFile == "" || keyFile == "" {
+		return errors.New("HTTP TLS requires both --http-cert and --http-key")
+	}
+	cfg.Security.ServerHTTPTLS.Cert = certFile
+	cfg.Security.ServerHTTPTLS.Key = keyFile
+	cfg.Security.ServerHTTPTLS.CA = caFile
 	return nil
 }
 

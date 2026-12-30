@@ -135,10 +135,6 @@ func (jm *jobManager) StartReplay(cfg replay.ReplayConfig) error {
 		return errors.Errorf("a job is running: %s", running.String())
 	}
 
-	if len(cfg.Addr) > 0 {
-		return errors.New("Addr is not allowed in replay config")
-	}
-
 	cfg.ConfigGetter = jm.cfgGetter
 	newJob := &replayJob{
 		job: job{
