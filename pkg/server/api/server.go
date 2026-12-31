@@ -82,6 +82,10 @@ type Server struct {
 }
 
 func NewServer(cfg config.API, lg *zap.Logger, mgr Managers, handler HTTPHandler, ready *atomic.Bool) (*Server, error) {
+	if err := cfg.Check(); err != nil {
+		return nil, err
+	}
+
 	grpcOpts := []grpc_zap.Option{
 		grpc_zap.WithLevels(func(code codes.Code) zapcore.Level {
 			return zap.InfoLevel

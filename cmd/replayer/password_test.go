@@ -40,3 +40,17 @@ func TestResolveReplayPassword(t *testing.T) {
 	_, err = resolveReplayPassword(cmd, "from-argv", path)
 	require.ErrorContains(t, err, "only one of --password and --password-file")
 }
+
+func TestRedactPasswordFromArgs(t *testing.T) {
+	args := []string{"replayer", "--password", "sentinel-secret", "--input", "/tmp/traffic"}
+	redactPasswordFromArgs(args)
+	require.Equal(t, []string{"replayer", "--password", "xxxxx", "--input", "/tmp/traffic"}, args)
+
+	args = []string{"replayer", "--password=sentinel-secret", "--password-file", "/tmp/password"}
+	redactPasswordFromArgs(args)
+	require.Equal(t, []string{"replayer", "--password=xxxxx", "--password-file", "/tmp/password"}, args)
+
+	args = []string{"replayer", "--username", "--password", "--password", "sentinel-secret", "--service-mode"}
+	redactPasswordFromArgs(args)
+	require.Equal(t, []string{"replayer", "--username", "--password", "xxxxx", "xxxxx", "--service-mode"}, args)
+}

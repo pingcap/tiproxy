@@ -52,7 +52,7 @@ func main() {
 	cmdEndTime := rootCmd.PersistentFlags().Time("command-end-time", time.Time{}, []string{time.RFC3339, time.RFC3339Nano}, "the end time to replay the traffic, format is RFC3339. The command whose end ts is before this end time will be ignored.")
 	ignoreErrs := rootCmd.PersistentFlags().Bool("ignore-errs", false, "ignore errors when replaying")
 	bufSize := rootCmd.PersistentFlags().Int("bufsize", 100000, "the size of buffer for reordering commands from audit files. 0 means no buffering.")
-	pprofAddr := rootCmd.PersistentFlags().String("pprof-addr", "", "listen address for the HTTP API. Empty binds 127.0.0.1:3080 in service mode and 127.0.0.1:0 otherwise.")
+	pprofAddr := rootCmd.PersistentFlags().String("pprof-addr", "", "listen address for the HTTP API, e.g. 127.0.0.1:6060. Empty disables the API unless --service-mode is set, in which case it binds 127.0.0.1:3080. A missing host binds 127.0.0.1.")
 	httpCertFile := rootCmd.PersistentFlags().String("http-cert", "", "certificate file for the HTTP API")
 	httpKeyFile := rootCmd.PersistentFlags().String("http-key", "", "private key file for the HTTP API")
 	httpCAFile := rootCmd.PersistentFlags().String("http-ca", "", "CA file to verify HTTP API client certificates")
@@ -72,19 +72,21 @@ func main() {
 	redactInfoLog := rootCmd.PersistentFlags().String("redact-info-log", "true", "redact sensitive information in traffic replay report tables: true, false, or marker")
 
 	rootCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		// pprof cmdline reads os.Args, so strip --password before the API can start.
+		redactPasswordFromArgs(os.Args)
+
 		// set up general managers
 		var redactLog config.RedactInfoLogType
 		if err := redactLog.UnmarshalJSON([]byte(strconv.Quote(*redactInfoLog))); err != nil {
 			return err
 		}
-		apiAddr := *pprofAddr
-		if apiAddr == "" {
-			if *serviceMode {
-				apiAddr = "127.0.0.1:3080"
-			} else {
-				// One-shot CLI replay still starts the admin API. Keep it on
-				// loopback, but do not require TiProxy's default 3080 port.
-				apiAddr = "127.0.0.1:0"
+		apiAddr, enableAPI, err := resolveReplayerAPIAddr(*pprofAddr, *serviceMode)
+		if err != nil {
+			return err
+		}
+		if enableAPI {
+			if err := requireHTTPTLSForNonLoopback(apiAddr, *httpCertFile, *httpKeyFile); err != nil {
+				return err
 			}
 		}
 		cfg := &config.Config{
@@ -97,7 +99,7 @@ func main() {
 			API: config.API{
 				Addr: apiAddr,
 			},
-			EnableTrafficReplay: true,
+			EnableTrafficReplay: enableAPI,
 		}
 		cfg.Security.RedactInfoLog = redactLog
 		if err := applyServerHTTPTLS(cfg, *httpCertFile, *httpKeyFile, *httpCAFile); err != nil {
@@ -132,20 +134,23 @@ func main() {
 		idMgr := id.NewIDManager()
 		r := mgrrp.NewJobManager(lg, cfgMgr, certMgr, idMgr, hsHandler)
 
-		// start api server
-		mgrs := api.Managers{
-			CfgMgr:        cfgMgr,
-			NsMgr:         nil,
-			CertMgr:       certMgr,
-			BackendReader: nil,
-			ReplayJobMgr:  r,
-			Health:        healthMgr,
-		}
-		var ready atomic.Bool
-		ready.Store(true)
-		apiServer, err := api.NewServer(cfg.API, lg.Named("api"), mgrs, nil, &ready)
-		if err != nil {
-			return err
+		// start api server only when it is explicitly enabled
+		var apiServer *api.Server
+		if enableAPI {
+			mgrs := api.Managers{
+				CfgMgr:        cfgMgr,
+				NsMgr:         nil,
+				CertMgr:       certMgr,
+				BackendReader: nil,
+				ReplayJobMgr:  r,
+				Health:        healthMgr,
+			}
+			var ready atomic.Bool
+			ready.Store(true)
+			apiServer, err = api.NewServer(cfg.API, lg.Named("api"), mgrs, nil, &ready)
+			if err != nil {
+				return err
+			}
 		}
 
 		// set up signal handler
@@ -210,7 +215,9 @@ func main() {
 
 		cancel()
 		r.Close()
-		_ = apiServer.Close()
+		if apiServer != nil {
+			_ = apiServer.Close()
+		}
 		memMgr.Close()
 		certMgr.Close()
 		_ = lgMgr.Close()

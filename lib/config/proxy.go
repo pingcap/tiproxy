@@ -105,6 +105,22 @@ type API struct {
 	ProxyProtocol string `yaml:"proxy-protocol,omitempty" toml:"proxy-protocol,omitempty" json:"proxy-protocol,omitempty" reloadable:"false"`
 }
 
+func (api *API) Check() error {
+	if _, _, err := SplitAPIListenAddr(api.Addr); err != nil {
+		return errors.Wrapf(ErrInvalidConfigValue, "invalid api.addr: %v", err)
+	}
+	return nil
+}
+
+// SplitAPIListenAddr accepts an empty host but requires an explicit port.
+func SplitAPIListenAddr(addr string) (string, string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err == nil && port == "" {
+		return "", "", &net.AddrError{Err: "missing port in address", Addr: addr}
+	}
+	return host, port, err
+}
+
 type LogOnline struct {
 	Level   string  `yaml:"level" toml:"level" json:"level" reloadable:"true"`
 	LogFile LogFile `yaml:"log-file" toml:"log-file" json:"log-file"`
@@ -232,6 +248,9 @@ func (cfg *Config) Check() error {
 		return errors.Wrapf(ErrInvalidConfigValue, "conn-buffer-size must be between 1K and 16M")
 	}
 	if err := cfg.Proxy.Check(); err != nil {
+		return err
+	}
+	if err := cfg.API.Check(); err != nil {
 		return err
 	}
 

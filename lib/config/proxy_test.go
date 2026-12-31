@@ -133,7 +133,6 @@ func TestConfigZeroValueOverridesRoundTrip(t *testing.T) {
 	cfg.Proxy.FrontendKeepalive = KeepAlive{}
 	cfg.Proxy.BackendHealthyKeepalive = KeepAlive{}
 	cfg.Proxy.BackendUnhealthyKeepalive = KeepAlive{}
-	cfg.API.Addr = ""
 	cfg.Log.Level = ""
 	cfg.Log.Encoder = ""
 	cfg.Log.LogFile.MaxSize = 0

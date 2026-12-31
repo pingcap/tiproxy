@@ -94,6 +94,14 @@ func createServerWithConfig(t *testing.T, tomlConfig string) (*Server, doHTTPFun
 	return srv, do("http", http.DefaultClient), do("https", httpsClient)
 }
 
+func TestNewServerRejectsEmptyAddr(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	ready := atomic.NewBool(true)
+	srv, err := NewServer(config.API{Addr: ""}, lg, Managers{}, nil, ready)
+	require.ErrorIs(t, err, config.ErrInvalidConfigValue)
+	require.Nil(t, srv)
+}
+
 func TestGrpc(t *testing.T) {
 	srv, _ := createServer(t)
 	addr := srv.listener.Addr().String()
